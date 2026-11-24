@@ -75,6 +75,10 @@ impl Fixture {
     pub fn historical() -> Self {
         Self::from_materials(crate::intraday::tests::primary_historical_materials())
     }
+    #[cfg(feature = "models-bridge")]
+    pub fn historical_at(date: chrono::NaiveDate) -> Self {
+        Self::from_materials(crate::intraday::tests::primary_materials_at(date))
+    }
     fn from_materials((mut base, materials): (crate::ShadowConfig, [Vec<u8>; 4])) -> Self {
         base.lmax_ms = 10000;
         base.clock_uncertainty_ms = 100;

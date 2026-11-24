@@ -1,0 +1,41 @@
+{
+  "schema": "finam.shadow.incident-clock.v1",
+  "run_id": "usd-ri-v8-models-20261123-0700-r1",
+  "source_commit": "10e74757a8786ad6aa0e771ffb199cf2a0fcbb77",
+  "result_zip_sha256": "4ef5304a18335127ae21ab784c76e474987126b05d29cbce18d10dd8ee3d5bf4",
+  "control_member": "state/observations/managed-control.jsonl",
+  "control_sha256": "da3edfdedbd54a97dea4e65beeba31943600974547d32c49c36c5f57f19ecbda",
+  "session_open_ms": 1795406400000,
+  "source_commits": 8,
+  "next_label_ms": 1795411200000,
+  "required_close_ms": 1795411800000,
+  "old_terminal_at_ms": 1795411562093,
+  "sources": [
+    {
+      "instrument": "usdrubf",
+      "initial_subscribe_ms": 1795406407625,
+      "first_fault_ms": 1795411048895,
+      "first_resubscribe_ms": 1795411050147,
+      "second_fault_ms": 1795411517090,
+      "second_resubscribe_ms": 1795411518120,
+      "second_auth_generation": 5,
+      "provider_ack": false,
+      "last_matched_pong_ms": 1795411548115,
+      "last_live_data_ms": 1795411533462
+    },
+    {
+      "instrument": "riz6",
+      "initial_subscribe_ms": 1795406407651,
+      "first_fault_ms": 1795411133631,
+      "first_resubscribe_ms": 1795411134723,
+      "second_fault_ms": 1795411517091,
+      "second_resubscribe_ms": 1795411518126,
+      "second_auth_generation": 5,
+      "provider_ack": false,
+      "last_matched_pong_ms": 1795411548117,
+      "last_live_data_ms": null
+    }
+  ],
+  "scope": "observed timing projection; no raw market payload or LIVE admission",
+  "continuation_after_old_terminal": "synthetic test branch, not an observed result"
+}

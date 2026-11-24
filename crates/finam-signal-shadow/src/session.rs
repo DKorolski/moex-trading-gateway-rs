@@ -48,6 +48,21 @@ pub struct CanonicalPublication {
     pub(crate) committed_at_ms: i64,
     pub(crate) model_result_at_ms: i64,
 }
+/// A source publication does not attest a model result or invent its clock.
+pub(crate) struct SourcePublication {
+    pub label_ms: i64,
+    pub source_sha256: String,
+    pub committed_at_ms: i64,
+}
+impl From<CanonicalPublication> for SourcePublication {
+    fn from(p: CanonicalPublication) -> Self {
+        Self {
+            label_ms: p.label_ms,
+            source_sha256: p.source_sha256,
+            committed_at_ms: p.committed_at_ms,
+        }
+    }
+}
 
 impl ObservedSession {
     /// A shared-feed barrier includes every consumer's callback/feedback/fsync.

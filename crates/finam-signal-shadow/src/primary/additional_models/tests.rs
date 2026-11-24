@@ -15,7 +15,7 @@ use finam_shadow_models::local::contract::*;
 use serde_json::{json, Value};
 mod references;
 
-pub(super) const T: i64 = 1_793_592_000_000; // synthetic 02-Nov first session, never current DATA
+pub(crate) const T: i64 = 1_793_592_000_000; // synthetic 02-Nov first session, never current DATA
 pub(super) const ACCOUNT: &str = "SYNTHETIC_ACCOUNT_ONLY";
 fn at(t: i64) -> DateTime<Utc> {
     DateTime::from_timestamp_millis(t).unwrap()
@@ -112,9 +112,15 @@ pub(super) fn evidence(i: ShadowInstrument) -> InstrumentEvidence {
         bootstrap_reference_start_ms: T - 86400000,
     }
 }
-pub(super) fn prepared() -> Prepared {
+pub(crate) fn prepared() -> Prepared {
     let m = manifest();
     Prepared::admit(plan(&m), m, INSTRUMENTS.map(evidence).into()).unwrap()
+}
+pub(crate) fn prepared_eod() -> Prepared {
+    let m = manifest();
+    let mut p = plan(&m);
+    p.stop_at_ms = T + 101 * 600_000 + 10_000;
+    Prepared::admit(p, m, INSTRUMENTS.map(evidence).into()).unwrap()
 }
 pub(super) fn row(t: i64, price: &str) -> Value {
     json!({"timestamp":at(t).to_rfc3339(),"open":{"value":price},"high":{"value":price},"low":{"value":price},"close":{"value":price},"volume":{"value":"2"}})

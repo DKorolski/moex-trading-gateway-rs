@@ -8,8 +8,8 @@ pub const REST_BACKOFF_MS: [u64; 3] = [1000, 2000, 4000];
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryRequestScope {
-    pub episode: u8,
-    pub ordinal: u8,
+    pub episode: u64,
+    pub ordinal: u64,
     pub deadline_ms: i64,
 }
 
@@ -66,8 +66,10 @@ impl PrimaryProcessor {
     ) -> Result<RecoveryPlan, PrimaryError> {
         self.clock(now)?;
         if !self.policy.rest_tail_recovery()
-            || !(1..=3).contains(&scope.episode)
-            || !(1..=MAX_REST_READS).contains(&scope.ordinal)
+            || scope.episode == 0
+            || scope.ordinal == 0
+            || (!self.independent_md
+                && (scope.episode > 3 || scope.ordinal > u64::from(MAX_REST_READS)))
             || scope.deadline_ms <= now
             || scope.deadline_ms > self.run_deadline_ms
         {

@@ -21,6 +21,7 @@ use tokio::{
 };
 
 pub(super) enum Operation {
+    CloseDiagnostic(crate::socket::primary::CloseDiagnostic),
     BeginRecovery(crate::socket::primary::Failure),
     BeginDataRecovery(crate::socket::primary::Failure),
     RecoveryDataWait(super::reconnect::Snapshot),
@@ -76,7 +77,7 @@ struct Core {
     run_deadline_ms: i64,
     recovery_budget: super::reconnect::RunBudget,
     recovering: bool,
-    recovery_reads: u8,
+    recovery_reads: u64,
     expected_revision: u64,
     seen_revision: u64,
     owner: Coordinator,
@@ -88,6 +89,15 @@ struct Core {
 impl Core {
     fn step(&mut self, op: Operation) -> Result<Update, Cause> {
         let data_only = matches!(&op, Operation::BeginDataRecovery(_));
+        if let Operation::CloseDiagnostic(diagnostic) = op {
+            if !self.owner.processor.independent_md() {
+                return Err(Cause::Binding);
+            }
+            self.owner
+                .event(serde_json::json!({"event":"md_transport_close","diagnostic":diagnostic}))
+                .map_err(Cause::Coordinator)?;
+            return Ok(self.update());
+        }
         if let Operation::RecoveryFailure { audit, stage } = op {
             self.owner
                 .event(
@@ -274,14 +284,16 @@ impl Core {
                 {
                     return Err(Cause::Binding);
                 }
-                if self.recovery_reads >= crate::primary::MAX_REST_READS {
+                if !self.owner.processor.independent_md()
+                    && self.recovery_reads >= u64::from(crate::primary::MAX_REST_READS)
+                {
                     return Err(Cause::Recovery(
                         super::reconnect::Error::RestTailRequestsExhausted,
                     ));
                 }
                 let scope = crate::primary::RecoveryRequestScope {
                     episode: audit.episode,
-                    ordinal: self.recovery_reads + 1,
+                    ordinal: self.recovery_reads.checked_add(1).ok_or(Cause::Binding)?,
                     deadline_ms: audit.deadline_ms,
                 };
                 let plan = self
@@ -312,6 +324,7 @@ impl Core {
                         episode
                             .canonical_ready(&self.owner, &attempt, &resolved)
                             .map_err(Cause::Recovery)?;
+                        episode.refresh_md().map_err(Cause::Recovery)?;
                         self.recovering = false;
                         self.owner.event(serde_json::json!({"event":"primary_recovery_episode_ready","audit":episode.audit().snapshot()})).map_err(Cause::Coordinator)?;
                         return Ok(self.update());
@@ -541,7 +554,9 @@ impl Core {
             Operation::Pause(gate) => gate.wait(&self.stop),
             #[cfg(test)]
             Operation::Final(_) => unreachable!(),
-            Operation::Finalize(_) | Operation::DrainAudit(_, _) => unreachable!(),
+            Operation::Finalize(_)
+            | Operation::DrainAudit(_, _)
+            | Operation::CloseDiagnostic(_) => unreachable!(),
             Operation::BeginRecovery(_)
             | Operation::BeginDataRecovery(_)
             | Operation::RecoveryFailure { .. }

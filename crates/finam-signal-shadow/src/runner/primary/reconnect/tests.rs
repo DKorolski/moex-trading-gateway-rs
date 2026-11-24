@@ -18,6 +18,79 @@ fn runtime(work: impl Future<Output = ()>) {
         .unwrap()
         .block_on(work);
 }
+#[cfg(feature = "models-bridge")]
+#[test]
+fn md_network_budget_crosses_legacy_episode_and_attempt_caps_without_counter_wrap() {
+    crate::primary::separated::tests::with_ri_owner(|mut owner, _group| {
+        runtime(async {
+            tokio::time::pause();
+            let mut budget = RunBudget::new(&owner).unwrap();
+            budget.episodes = 255; // boundary test, NOT a claim of 255 successful physical runs
+            let mut episode = budget.begin(&mut owner, fault(1)).unwrap();
+            assert_eq!(episode.audit().snapshot().episode, 256);
+            for ordinal in 1..=8 {
+                let began = Instant::now();
+                let permit = episode.next_attempt().await.unwrap();
+                assert_eq!(permit.ordinal(), ordinal);
+                assert_eq!(permit.generation(), ordinal + 1);
+                assert!(began.elapsed() <= Duration::from_millis(30_001));
+                crate::timing::advance_fixture_clock(began.elapsed().as_millis() as u64);
+                episode.attempt_failed(Error::Transport(Kind::Connect));
+            }
+            episode.attempt = 255;
+            let permit = episode.next_attempt().await.unwrap();
+            assert_eq!(permit.ordinal(), 256);
+            assert_eq!(permit.generation(), 257);
+            episode.attempt_failed(Error::Transport(Kind::Connect));
+            crate::timing::advance_fixture_clock(600_000);
+            assert_eq!(
+                episode.next_attempt().await.err(),
+                Some(Error::EpisodeDeadline)
+            );
+        });
+    });
+}
+#[cfg(feature = "models-bridge")]
+#[test]
+fn md_rest_requests_can_renew_past_four_but_keep_same_prefix_and_deadline() {
+    crate::primary::separated::tests::with_ri_owner(|mut owner, _group| {
+        use crate::primary::RecoveryRequestScope;
+        let start = crate::timing::now_ms();
+        crate::timing::advance_fixture_clock(650_000);
+        owner.latch_recovery().unwrap();
+        let mut previous = None;
+        for ordinal in 1..=6 {
+            let scope = RecoveryRequestScope {
+                episode: 256,
+                ordinal,
+                deadline_ms: start + 1_000_000,
+            };
+            let plan = owner
+                .issue_recovery_request(start + 600_000, scope, previous.as_ref())
+                .unwrap();
+            assert_eq!(plan.scope().unwrap().ordinal, ordinal);
+            assert_eq!(owner.processor().counters().committed, 0);
+            // Private native seam: emulate a COMPLETED transient GET, not an
+            // admitted response or a model callback.
+            owner
+                .processor
+                .retire_failed_recovery_request(&plan, crate::timing::now_ms())
+                .unwrap();
+            previous = Some(plan);
+        }
+        let scope = RecoveryRequestScope {
+            episode: 256,
+            ordinal: 7,
+            deadline_ms: start + 1_000_001,
+        };
+        assert!(
+            owner
+                .issue_recovery_request(start + 600_000, scope, previous.as_ref())
+                .is_err(),
+            "renewal cannot extend the frozen deadline"
+        );
+    });
+}
 #[test]
 fn original_fault_and_both_latches_exist_before_any_recovery_await() {
     fixture(false, |mut owner, _| {
@@ -80,7 +153,7 @@ fn three_backoffs_are_exact_and_fourth_attempt_is_forbidden() {
                     began.elapsed() >= target
                         && began.elapsed() <= target + Duration::from_millis(1)
                 );
-                assert_eq!(permit.ordinal(), ordinal as u8 + 1);
+                assert_eq!(permit.ordinal(), ordinal as u64 + 1);
                 assert_eq!(permit.generation(), ordinal as u64 + 2);
                 assert_eq!(
                     episode
@@ -350,7 +423,7 @@ fn fourth_recovery_episode_is_not_authorized() {
                 let state = repaired(&mut owner, &mut budget, T + i * 2 * 600000, false)
                     .await
                     .snapshot();
-                assert_eq!(state.episode, i as u8);
+                assert_eq!(state.episode, i as u64);
             }
             let generation = owner.processor().generation();
             assert_eq!(

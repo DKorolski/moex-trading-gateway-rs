@@ -102,6 +102,46 @@ pub struct PreparedEntry {
     prepared_at_ms: i64,
 }
 impl PreparedEntry {
+    #[cfg(feature = "models-bridge")]
+    pub(crate) fn into_md_source(
+        self,
+        deadline_ms: i64,
+    ) -> anyhow::Result<super::separated::AdmittedSource> {
+        anyhow::ensure!(
+            self.prefix.is_none()
+                && matches!(self.plan.startup, Startup::FreshSession)
+                && deadline_ms <= self.config.base.run_deadline_utc_ms
+                && deadline_ms > crate::timing::now_ms(),
+            "MD-only fresh entry; restart/adoption closed"
+        );
+        self.calendar
+            .validate_entry(crate::timing::now_ms())
+            .map_err(|_| anyhow::anyhow!("entry calendar"))?;
+        let processor = super::PrimaryProcessor::from_config(
+            &self.config,
+            instrument(),
+            self.calendar.required().to_vec(),
+            1,
+            crate::timing::now_ms(),
+        )
+        .map_err(|_| anyhow::anyhow!("native IMOEXF source"))?;
+        Ok(super::separated::AdmittedSource {
+            processor,
+            calendar: self.calendar,
+            account_sha256: digest(self.plan.account_id.as_bytes()),
+            metadata_valid_until_ms: i64::MAX,
+            settings: crate::runner::primary::runtimes::RuntimeSettings {
+                config_sha256: self
+                    .config
+                    .fingerprint()
+                    .map_err(|_| anyhow::anyhow!("source config"))?,
+                deadline_ms,
+                clock_uncertainty_ms: self.config.base.clock_uncertainty_ms,
+                stop_timeout_ms: self.config.base.stop_timeout_ms,
+                policy: self.config.primary,
+            },
+        })
+    }
     pub fn account_id(&self) -> &str {
         &self.plan.account_id
     }

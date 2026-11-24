@@ -30,6 +30,49 @@ fn lease(ttl: u64) -> AccessTokenLease {
 async fn pair(lease: AccessTokenLease) -> Pair {
     pair_for(lease, broker_finam::ShadowInstrument::Imoexf).await
 }
+
+#[tokio::test]
+async fn frame_and_provider_close_diagnostics_hash_reasons_without_retaining_secrets() {
+    use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+    for event in [false, true] {
+        let mut p = pair(lease(900)).await;
+        subscribe(&mut p).await;
+        let reason = "Bearer secret-token account=private-account \n untrusted";
+        let message = if event {
+            Message::Text(
+                json!({"type":"EVENT","eventInfo":{"event":"CONNECTION_CLOSED",
+                "code":1008,"reason":reason}})
+                .to_string(),
+            )
+        } else {
+            Message::Close(Some(CloseFrame {
+                code: CloseCode::Policy,
+                reason: reason.into(),
+            }))
+        };
+        p.peer.send(message).await.unwrap();
+        assert_eq!(p.task.await.unwrap().unwrap_err().kind, Kind::Close);
+        let d = p.slot.close_diagnostic().unwrap();
+        assert_eq!(
+            d.kind,
+            if event {
+                CloseKind::ProviderEvent
+            } else {
+                CloseKind::Frame
+            }
+        );
+        assert_eq!(d.code, Some(1008));
+        assert_eq!(d.generation, 1);
+        assert_eq!(d.auth_generation, 4);
+        assert_eq!(d.reason_len, reason.len());
+        assert_eq!(d.reason_sha256, crate::seed::digest(reason.as_bytes()));
+        assert!(d.subscription_key_sha256.is_none());
+        let encoded = serde_json::to_string(&d).unwrap();
+        for secret in ["secret-token", "private-account", "untrusted", "Bearer"] {
+            assert!(!encoded.contains(secret));
+        }
+    }
+}
 async fn pair_for(lease: AccessTokenLease, instrument: broker_finam::ShadowInstrument) -> Pair {
     let (a, b) = tokio::io::duplex(512 * 1024);
     let socket = WebSocketStream::from_raw_socket(a, Role::Client, Some(config())).await;

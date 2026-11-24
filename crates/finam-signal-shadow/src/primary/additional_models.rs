@@ -5,10 +5,11 @@ pub mod executable;
 pub mod managed;
 mod plan;
 pub mod reader;
+mod separated;
 pub use cohort::{Cohort, Finish, Progress};
 pub use plan::{IdentityReceipt, InstrumentEvidence, Plan, Prepared};
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Exact component contract; includes the shared adapters it relies on.
 pub fn implementation() -> String {
@@ -37,6 +38,7 @@ pub fn implementation() -> String {
             include_bytes!("calendar.rs").as_slice(),
             include_bytes!("wire.rs").as_slice(),
             include_bytes!("../../src/socket/primary.rs").as_slice(),
+            include_bytes!("../../src/socket/primary/close.rs").as_slice(),
             include_bytes!("../../src/runner/primary/http.rs").as_slice(),
             include_bytes!("../../../broker-finam/src/shadow_instrument.rs").as_slice(),
             include_bytes!("../../../broker-finam/src/sparse_m10.rs").as_slice(),

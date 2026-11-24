@@ -322,6 +322,7 @@ where
 }
 
 struct Engine<F> {
+    independent_md: bool,
     writer: Writer,
     connection: Connection,
     fetch: F,
@@ -582,6 +583,13 @@ where
         self.connection.stop.stop();
         let jobs = self.drain_jobs(deadline, false).await;
         let (socket, report) = self.connection.drain(deadline).await;
+        if self.independent_md {
+            if let Some(diagnostic) = self.connection.slot.take_close_diagnostic() {
+                self.writer
+                    .call_until(Operation::CloseDiagnostic(diagnostic), Some(deadline))
+                    .await?;
+            }
+        }
         self.scope.socket = None;
         if let Some(report) = report {
             self.socket_report = Some(report);
@@ -945,7 +953,9 @@ where
                 return Err(Cause::Binding);
             }
             let scope = plan.scope().ok_or(Cause::Binding)?;
-            if scope.ordinal >= crate::primary::MAX_REST_READS {
+            if !episode.independent_md()
+                && scope.ordinal >= u64::from(crate::primary::MAX_REST_READS)
+            {
                 if ws_historical {
                     // The GET cap is not a reset or a fifth request. Keep the
                     // SAME episode/connection alive for an authorized WS source.
@@ -961,7 +971,9 @@ where
                 }
                 return Err(Cause::Recovery(reconnect::Error::RestTailRequestsExhausted));
             }
-            let delay = crate::primary::REST_BACKOFF_MS[usize::from(scope.ordinal - 1)];
+            let delay = episode
+                .data_retry_delay(scope.ordinal)
+                .map_err(Cause::Recovery)?;
             let wake = (Instant::now() + Duration::from_millis(delay)).min(episode.deadline());
             // Keep servicing this same connection and STOP while waiting for
             // source availability. Neither latch is reset by Pending.
@@ -997,6 +1009,17 @@ where
             .unwrap_or_else(Instant::now);
         let http_drained = self.drain_jobs(deadline, requested_eod).await;
         let (socket_drained, report) = self.connection.drain(deadline).await;
+        if self.independent_md {
+            if let Some(diagnostic) = self.connection.slot.take_close_diagnostic() {
+                if let Err(cause) = self
+                    .writer
+                    .call_until(Operation::CloseDiagnostic(diagnostic), Some(deadline))
+                    .await
+                {
+                    self.faults.record(cause);
+                }
+            }
+        }
         self.scope.socket = None;
         if let Some(report) = report {
             self.socket_report = Some(report);
@@ -1157,6 +1180,7 @@ where
     FF: Future<Output = HttpOutcome> + Send + 'static,
 {
     let (config, root) = owner.session.runtime_settings().ok_or(Cause::Binding)?;
+    let independent_md = owner.processor().independent_md();
     let deadline_ms = config.deadline_ms;
     let clock_uncertainty_ms = config.clock_uncertainty_ms;
     let config_sha256 = config.config_sha256;
@@ -1194,6 +1218,7 @@ where
     let mut scope = Scope::new(root.clone(), faults.clone());
     scope.socket = connection.worker.as_ref().map(|h| h.abort_handle());
     let mut engine = Engine {
+        independent_md,
         writer,
         connection,
         fetch,

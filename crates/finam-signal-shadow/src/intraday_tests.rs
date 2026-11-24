@@ -203,7 +203,10 @@ pub(crate) fn primary_restart_materials() -> (ShadowConfig, [Vec<u8>; 4]) {
 /// No existing provider snapshot is re-timestamped; all fake rows are generated
 /// from this date, including four prior synthetic warmup sessions.
 pub(crate) fn primary_historical_materials() -> (ShadowConfig, [Vec<u8>; 4]) {
-    let f = fixture_at(19, chrono::NaiveDate::from_ymd_opt(2026, 9, 28).unwrap());
+    primary_materials_at(chrono::NaiveDate::from_ymd_opt(2026, 9, 28).unwrap())
+}
+pub(crate) fn primary_materials_at(date: chrono::NaiveDate) -> (ShadowConfig, [Vec<u8>; 4]) {
+    let f = fixture_at(19, date);
     (f.config, [f.reference, f.mapping, f.calendar, f.seed])
 }
 fn row(start: i64, i: usize) -> Value {

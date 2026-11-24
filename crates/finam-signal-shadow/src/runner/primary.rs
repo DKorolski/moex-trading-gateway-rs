@@ -222,6 +222,10 @@ impl Coordinator {
     pub fn latch_recovery(&mut self) -> Result<(), CoordinatorError> {
         self.latch_recovery_impl(false)
     }
+    #[cfg(all(test, feature = "models-bridge"))]
+    pub(crate) fn fixture_latch_data_recovery(&mut self) -> Result<(), CoordinatorError> {
+        self.latch_data_recovery()
+    }
     pub(super) fn latch_data_recovery(&mut self) -> Result<(), CoordinatorError> {
         self.latch_recovery_impl(true)
     }
@@ -237,6 +241,9 @@ impl Coordinator {
             self.processor.break_continuity();
         }
         self.recovery_completion = None;
+        self.session
+            .pause_source(data_only)
+            .map_err(CoordinatorError::Session)?;
         for slot in self.proofs.values_mut() {
             slot.completed = true;
             slot.response = None;
@@ -249,7 +256,7 @@ impl Coordinator {
 
     pub(super) fn try_ws_recovery(
         &mut self,
-        episode: u8,
+        episode: u64,
         deadline: i64,
         revision: u64,
     ) -> Result<bool, CoordinatorError> {
@@ -342,7 +349,8 @@ impl Coordinator {
             "ticket_sha256":plan.sha256(),"serial":plan.serial(),"generation":plan.generation(),
             "frontier_index":plan.next_index(),"start_ms":plan.request().start().timestamp_millis(),
             "cutover_ms":plan.request().end().timestamp_millis(),"issued_at_ms":plan.issued_at_ms(),
-            "deadline_ms":plan.deadline_ms(),"maximum_reads":crate::primary::MAX_REST_READS,
+            "deadline_ms":plan.deadline_ms(),"maximum_reads":
+                if self.processor.independent_md() { None } else { Some(crate::primary::MAX_REST_READS) },
             "startup_anchor":plan.startup_anchor(),
             "calendar_sha256":self.processor.calendar().map(|c|c.sha256())}),
         )?;
@@ -462,6 +470,9 @@ impl Coordinator {
         self.processor
             .bind_subscription(receipt, crate::timing::now_ms())
             .map_err(CoordinatorError::Source)?;
+        self.session
+            .subscription_bound(receipt)
+            .map_err(CoordinatorError::Session)?;
         self.event(serde_json::json!({"event":"primary_subscription_sent","generation":receipt.generation(),
             "sent_at_ms":receipt.sent_at_ms(),"auth_generation":receipt.auth_generation(),"provider_ack":false}))
     }
@@ -515,6 +526,16 @@ impl Coordinator {
         lane: crate::primary::additional_models::managed::Lane,
     ) -> Result<Self, CoordinatorError> {
         Self::with_consumers(processor, runtimes::Runtimes::additional(lane))
+    }
+    #[cfg(feature = "models-bridge")]
+    pub(crate) fn with_md(
+        mut processor: PrimaryProcessor,
+        md: crate::primary::separated::Producer,
+    ) -> Result<Self, CoordinatorError> {
+        processor
+            .enable_independent_md()
+            .map_err(CoordinatorError::Source)?;
+        Self::with_consumers(processor, runtimes::Runtimes::md_only(md))
     }
     fn with_consumers(
         processor: PrimaryProcessor,

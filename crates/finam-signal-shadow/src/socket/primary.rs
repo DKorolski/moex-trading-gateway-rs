@@ -12,6 +12,8 @@ use std::{
 };
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
+mod close;
+pub use close::{CloseDiagnostic, CloseKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum Kind {
@@ -41,10 +43,16 @@ pub struct FailureSlot(
     Arc<Mutex<Option<Failure>>>,
     Option<crate::primary::ContinuityGate>,
     Option<StopHandle>,
+    Arc<Mutex<Option<CloseDiagnostic>>>,
 );
 impl FailureSlot {
     pub(crate) fn with_gate(gate: crate::primary::ContinuityGate, root: StopHandle) -> Self {
-        Self(Arc::new(Mutex::new(None)), Some(gate), Some(root))
+        Self(
+            Arc::new(Mutex::new(None)),
+            Some(gate),
+            Some(root),
+            Arc::new(Mutex::new(None)),
+        )
     }
     pub(crate) fn record(&self, value: Failure) {
         let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -61,6 +69,12 @@ impl FailureSlot {
     }
     pub fn first(&self) -> Option<Failure> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    pub fn close_diagnostic(&self) -> Option<CloseDiagnostic> {
+        self.3.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    pub(crate) fn take_close_diagnostic(&self) -> Option<CloseDiagnostic> {
+        self.3.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 }
 
@@ -407,7 +421,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                                         let receipt=Subscription{generation:self.generation,sent_at_ms:crate::timing::now_ms(),auth_generation:self.auth_generation,instrument:self.instrument,owner:self.owner.clone()};
                                         started.take().ok_or(Kind::Protocol)?.send(receipt).map_err(|_|Kind::OwnerGone)?;
                                     }
-                                    Some("CONNECTION_CLOSED")=>return Err(Kind::Close),_=>(),
+                                    Some("CONNECTION_CLOSED")=>{
+                                        let info=envelope.event_info.as_ref();
+                                        let code=info.and_then(|v|v.get("code")).and_then(serde_json::Value::as_u64).and_then(|v|u16::try_from(v).ok());
+                                        let reason=info.and_then(|v|v.get("reason").or_else(||v.get("message"))).and_then(serde_json::Value::as_str).unwrap_or("");
+                                        self.close_diagnostic(CloseKind::ProviderEvent,code,reason,received_ms);
+                                        return Err(Kind::Close);
+                                    },_=>(),
                                 }
                                 continue;
                             }
@@ -425,7 +445,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Driver<S> {
                                 result=tokio::time::timeout_at(self.deadline.min(Instant::now()+Duration::from_secs(5)),self.socket.flush())=>{result.map_err(|_|Kind::Send)?.map_err(|_|Kind::Send)?;}}
                         }
                         Message::Pong(payload)=>self.watch.pong(&payload,received_mono),
-                        Message::Close(_)=>return Err(Kind::Close),_=>return Err(Kind::Protocol),
+                        Message::Close(frame)=>{
+                            self.close_diagnostic(CloseKind::Frame,frame.as_ref().map(|f|u16::from(f.code)),frame.as_ref().map_or("",|f|f.reason.as_ref()),received_ms);
+                            return Err(Kind::Close);
+                        },_=>return Err(Kind::Protocol),
                     }
                 }
             }

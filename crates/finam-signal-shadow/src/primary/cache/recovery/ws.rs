@@ -28,7 +28,7 @@ pub struct WsRecoveryReceipt {
     pub processing_mode: &'static str,
     pub timeliness: &'static str,
     pub broker_execution: bool,
-    pub episode: u8,
+    pub episode: u64,
     pub episode_deadline_ms: i64,
     pub continuity_revision: u64,
     pub data_gap_at_ms: i64,
@@ -137,7 +137,7 @@ impl PrimaryProcessor {
     }
     pub(crate) fn prepare_ws_recovery(
         &mut self,
-        episode: u8,
+        episode: u64,
         episode_deadline_ms: i64,
         continuity_revision: u64,
         now: i64,
@@ -152,7 +152,7 @@ impl PrimaryProcessor {
             || now >= episode_deadline_ms
             || now >= self.run_deadline_ms
             || episode == 0
-            || episode > 3
+            || (!self.independent_md && episode > 3)
             || self
                 .calendar
                 .as_ref()

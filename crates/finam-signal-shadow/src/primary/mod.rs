@@ -13,9 +13,13 @@ pub mod entry;
 pub mod eod;
 mod json;
 #[cfg(feature = "models-bridge")]
+pub mod lifecycle;
+#[cfg(feature = "models-bridge")]
 pub mod models_bridge;
 #[cfg(feature = "models-bridge")]
 pub mod models_entry;
+#[cfg(feature = "models-bridge")]
+pub mod separated;
 pub mod verify;
 pub(crate) use continuity::ContinuityGate;
 mod ingress;

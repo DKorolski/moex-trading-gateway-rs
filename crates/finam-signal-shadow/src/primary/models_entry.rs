@@ -77,6 +77,22 @@ pub struct PreparedModels {
     pub(crate) calendar: Vec<u8>,
 }
 impl PreparedModels {
+    /// Source-only IMOEXF owner, with the SAME independently driven numerical
+    /// consumers as USD/RI. Legacy open/run and their readers are unchanged.
+    pub fn into_separated(
+        self,
+        output: &Path,
+        stop: StopHandle,
+    ) -> Result<super::separated::Separated> {
+        let receipt = json!({"schema":"finam.shadow.separated-imoexf-admission.v1",
+            "receipt":self.receipt()?,"source_config":self.config,"model_plan":self.plan});
+        let deadline = match self.plan.stop {
+            StopMode::Bounded { stop_at_ms } => stop_at_ms,
+            StopMode::ModelEod => self.config.base.run_deadline_utc_ms,
+        };
+        let source = self.entry.into_md_source(deadline)?;
+        super::separated::Separated::create(self.manifest, vec![source], output, stop, receipt)
+    }
     pub fn account_id(&self) -> &str {
         self.entry.account_id()
     }

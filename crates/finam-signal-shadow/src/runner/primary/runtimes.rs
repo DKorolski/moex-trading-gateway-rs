@@ -5,6 +5,7 @@
 use super::*;
 #[cfg(feature = "models-bridge")]
 use crate::primary::models_bridge::{ImoexfModelBridge, Projection};
+use crate::session::SourcePublication as Publication;
 use crate::{session::CanonicalPublication, transport::StopHandle, ValidatedConfig};
 use serde_json::json;
 
@@ -17,6 +18,8 @@ pub(crate) struct RuntimeSettings {
 }
 pub(super) struct Runtimes {
     #[cfg(feature = "models-bridge")]
+    md: Option<crate::primary::separated::Producer>,
+    #[cfg(feature = "models-bridge")]
     additional: Option<crate::primary::additional_models::managed::Lane>,
     members: Vec<ObservedSession>,
     model_eod_sealed: bool,
@@ -26,8 +29,26 @@ pub(super) struct Runtimes {
     barrier_fault: Option<(u64, bool)>,
 }
 impl Runtimes {
+    #[cfg(feature = "models-bridge")]
+    pub(crate) fn md_recovery(&self) -> Option<crate::primary::separated::Recovery> {
+        self.md.as_ref().map(|md| md.recovery())
+    }
+    pub(crate) fn recovery_ready(
+        &self,
+        p: &PrimaryProcessor,
+        receipt: &crate::primary::ResolvedRecovery,
+    ) -> Result<(), SessionError> {
+        #[cfg(feature = "models-bridge")]
+        if let Some(md) = &self.md {
+            return md.recovery_ready(p, receipt);
+        }
+        let _ = (p, receipt);
+        Ok(())
+    }
     pub fn single(session: ObservedSession) -> Self {
         Self {
+            #[cfg(feature = "models-bridge")]
+            md: None,
             members: vec![session],
             model_eod_sealed: false,
             #[cfg(feature = "models-bridge")]
@@ -55,6 +76,8 @@ impl Runtimes {
             return Err(CoordinatorError::Binding);
         }
         let mut result = Self {
+            #[cfg(feature = "models-bridge")]
+            md: None,
             members,
             model_eod_sealed: false,
             #[cfg(feature = "models-bridge")]
@@ -119,12 +142,20 @@ impl Runtimes {
     }
     pub fn primary_binding(&self) -> Option<(&str, i64, &crate::primary::PrimaryPolicy)> {
         #[cfg(feature = "models-bridge")]
+        if let Some(md) = &self.md {
+            return Some(md.binding());
+        }
+        #[cfg(feature = "models-bridge")]
         if let Some(lane) = &self.additional {
             return Some(lane.binding());
         }
         self.members[0].primary_binding()
     }
     pub fn runtime_settings(&self) -> Option<(RuntimeSettings, StopHandle)> {
+        #[cfg(feature = "models-bridge")]
+        if let Some(md) = &self.md {
+            return Some(md.settings());
+        }
         #[cfg(feature = "models-bridge")]
         if let Some(lane) = &self.additional {
             return Some(lane.settings());
@@ -145,6 +176,7 @@ impl Runtimes {
     #[cfg(feature = "models-bridge")]
     pub fn additional(lane: crate::primary::additional_models::managed::Lane) -> Self {
         Self {
+            md: None,
             additional: Some(lane),
             members: vec![],
             model_eod_sealed: false,
@@ -153,11 +185,48 @@ impl Runtimes {
             barrier_fault: None,
         }
     }
+    #[cfg(feature = "models-bridge")]
+    pub fn md_only(md: crate::primary::separated::Producer) -> Self {
+        Self {
+            md: Some(md),
+            additional: None,
+            members: vec![],
+            model_eod_sealed: false,
+            models: None,
+            #[cfg(test)]
+            barrier_fault: None,
+        }
+    }
+    pub fn subscription_bound(
+        &mut self,
+        sub: &crate::socket::primary::Subscription,
+    ) -> Result<(), SessionError> {
+        #[cfg(feature = "models-bridge")]
+        if let Some(md) = &self.md {
+            return md.subscribed(sub);
+        }
+        let _ = sub;
+        Ok(())
+    }
+    pub fn pause_source(&self, data_only: bool) -> Result<(), SessionError> {
+        #[cfg(feature = "models-bridge")]
+        if let Some(md) = &self.md {
+            return md.pause(data_only);
+        }
+        let _ = data_only;
+        Ok(())
+    }
     pub fn consume_canonical(
         &mut self,
         p: &mut crate::primary::PrimaryProcessor,
         input: crate::primary::AdmittedCanonicalM10,
-    ) -> Result<CanonicalPublication, CoordinatorError> {
+    ) -> Result<Publication, CoordinatorError> {
+        #[cfg(feature = "models-bridge")]
+        if let Some(md) = &mut self.md {
+            return md
+                .consume(p, crate::primary::separated::Input::Canonical(input))
+                .map_err(CoordinatorError::Session);
+        }
         #[cfg(feature = "models-bridge")]
         if let Some(lane) = &mut self.additional {
             return lane
@@ -165,19 +234,26 @@ impl Runtimes {
                     p,
                     crate::primary::additional_models::managed::Input::Canonical(input),
                 )
+                .map(Into::into)
                 .map_err(CoordinatorError::Session);
         }
         let publication = self.canonical(&input).map_err(CoordinatorError::Session)?;
         p.committed(input, publication.committed_at_ms)
             .map_err(CoordinatorError::Source)?;
-        Ok(publication)
+        Ok(publication.into())
     }
     pub fn consume_recovery(
         &mut self,
         p: &mut crate::primary::PrimaryProcessor,
         input: crate::primary::RecoveryInput,
         source: &AdmittedClosedM1Snapshot,
-    ) -> Result<CanonicalPublication, CoordinatorError> {
+    ) -> Result<Publication, CoordinatorError> {
+        #[cfg(feature = "models-bridge")]
+        if let Some(md) = &mut self.md {
+            return md
+                .consume(p, crate::primary::separated::Input::Rest(input, source))
+                .map_err(CoordinatorError::Session);
+        }
         #[cfg(feature = "models-bridge")]
         if let Some(lane) = &mut self.additional {
             return lane
@@ -185,6 +261,7 @@ impl Runtimes {
                     p,
                     crate::primary::additional_models::managed::Input::Rest(input, source),
                 )
+                .map(Into::into)
                 .map_err(CoordinatorError::Session);
         }
         let publication = self
@@ -192,13 +269,19 @@ impl Runtimes {
             .map_err(CoordinatorError::Session)?;
         p.recovered(input, publication.committed_at_ms)
             .map_err(CoordinatorError::Source)?;
-        Ok(publication)
+        Ok(publication.into())
     }
     pub fn consume_ws(
         &mut self,
         p: &mut crate::primary::PrimaryProcessor,
         input: crate::primary::WsRecoveryInput,
-    ) -> Result<CanonicalPublication, CoordinatorError> {
+    ) -> Result<Publication, CoordinatorError> {
+        #[cfg(feature = "models-bridge")]
+        if let Some(md) = &mut self.md {
+            return md
+                .consume(p, crate::primary::separated::Input::Ws(input))
+                .map_err(CoordinatorError::Session);
+        }
         #[cfg(feature = "models-bridge")]
         if let Some(lane) = &mut self.additional {
             return lane
@@ -206,6 +289,7 @@ impl Runtimes {
                     p,
                     crate::primary::additional_models::managed::Input::Ws(input),
                 )
+                .map(Into::into)
                 .map_err(CoordinatorError::Session);
         }
         let publication = self
@@ -213,12 +297,18 @@ impl Runtimes {
             .map_err(CoordinatorError::Session)?;
         p.recovered_ws(input, publication.committed_at_ms)
             .map_err(CoordinatorError::Source)?;
-        Ok(publication)
+        Ok(publication.into())
     }
     pub fn primary_runtime(&self) -> Option<(&ValidatedConfig, StopHandle)> {
-        self.members[0].primary_runtime()
+        self.members
+            .first()
+            .and_then(ObservedSession::primary_runtime)
     }
     pub fn recoverable_primary(&self) -> bool {
+        #[cfg(feature = "models-bridge")]
+        if self.md.is_some() {
+            return true;
+        }
         #[cfg(feature = "models-bridge")]
         if self.additional.is_some() {
             return true;
@@ -228,6 +318,11 @@ impl Runtimes {
             .all(ObservedSession::recoverable_primary)
     }
     pub fn bind_live_continuity(&mut self, gate: crate::primary::ContinuityGate) {
+        #[cfg(feature = "models-bridge")]
+        if let Some(md) = &mut self.md {
+            md.bind_gate(gate);
+            return;
+        }
         #[cfg(feature = "models-bridge")]
         if let Some(lane) = &mut self.additional {
             lane.bind_gate(gate);
@@ -260,6 +355,10 @@ impl Runtimes {
     }
     pub fn record_transport(&mut self, event: &impl Serialize) -> Result<(), SessionError> {
         #[cfg(feature = "models-bridge")]
+        if let Some(md) = &self.md {
+            return md.event(serde_json::to_value(event).map_err(|_| SessionError::Evidence)?);
+        }
+        #[cfg(feature = "models-bridge")]
         if let Some(lane) = &mut self.additional {
             return lane.event(serde_json::to_value(event).map_err(|_| SessionError::Evidence)?);
         }
@@ -269,6 +368,10 @@ impl Runtimes {
         &mut self,
         source: &AdmittedClosedM1Snapshot,
     ) -> Result<(), SessionError> {
+        #[cfg(feature = "models-bridge")]
+        if let Some(md) = &self.md {
+            return md.reference(source);
+        }
         #[cfg(feature = "models-bridge")]
         if let Some(lane) = &mut self.additional {
             return lane.reference(source);
@@ -373,6 +476,10 @@ impl Runtimes {
     }
     pub fn finish(&mut self, reason: &str) -> Result<(), SessionError> {
         #[cfg(feature = "models-bridge")]
+        if let Some(md) = &mut self.md {
+            return md.finish(reason);
+        }
+        #[cfg(feature = "models-bridge")]
         if let Some(lane) = &mut self.additional {
             return lane.finish(reason);
         }
@@ -398,6 +505,10 @@ impl Runtimes {
     /// Fail closed rather than present a primary consumer's EOD as cohort PASS.
     pub fn eod_model_ready(&self) -> bool {
         #[cfg(feature = "models-bridge")]
+        if self.md.is_some() {
+            return false;
+        }
+        #[cfg(feature = "models-bridge")]
         if self.additional.is_some() {
             return false;
         }
@@ -409,6 +520,10 @@ impl Runtimes {
         ready
     }
     pub fn eod_snapshot(&self) -> serde_json::Value {
+        #[cfg(feature = "models-bridge")]
+        if self.md.is_some() {
+            return json!({"scope":"separated_md_only","model_completion_attested":false,"full_session_qualified":false});
+        }
         #[cfg(feature = "models-bridge")]
         if self.additional.is_some() {
             return json!({"scope":"usd_ri_managed_source_only","full_session_qualified":false});
@@ -428,6 +543,10 @@ impl Runtimes {
         value
     }
     pub fn journal_seal(&self) -> Option<crate::primary::eod::JournalSeal> {
+        #[cfg(feature = "models-bridge")]
+        if self.md.is_some() {
+            return None;
+        }
         #[cfg(feature = "models-bridge")]
         if self.additional.is_some() {
             return None;

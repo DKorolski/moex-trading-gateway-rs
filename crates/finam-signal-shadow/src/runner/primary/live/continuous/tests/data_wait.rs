@@ -385,6 +385,8 @@ fn v7_terminal_failure_metadata_survives_already_latched_stop_without_market_act
                         canonical_unresolved: true,
                         last_error: Some(reconnect::Error::EpisodeDeadline),
                         terminal: Some(reconnect::Error::EpisodeDeadline),
+                        #[cfg(feature = "models-bridge")]
+                        md: None,
                     },
                 })
                 .await

@@ -49,7 +49,7 @@ pub(crate) fn validate(
     super::ws::validate(config, bytes, required, now)?;
     let enabled = config.primary.rest_tail_recovery();
     let mut requests = BTreeMap::<String, Request>::new();
-    let mut episodes = BTreeMap::<u8, (i64, i64, u8)>::new(); // fault, deadline, reads
+    let mut episodes = BTreeMap::<u64, (i64, i64, u64)>::new(); // legacy limits remain 3/4
     let mut active_episode = None;
     let mut active = None::<String>;
     let mut generation = None;
@@ -103,8 +103,8 @@ pub(crate) fn validate(
                         && deadline <= eod
                         && deadline <= config.base.run_deadline_utc_ms,
                 )?;
-                require(episodes.insert(id as u8, (fault, deadline, 0)).is_none())?;
-                active_episode = Some(id as u8);
+                require(episodes.insert(id, (fault, deadline, 0)).is_none())?;
+                active_episode = Some(id);
             }
             "primary_recovery_attempt_prepared" => {
                 if let Some(hash) = active.take() {
@@ -153,7 +153,7 @@ pub(crate) fn validate(
                 require(r.state == State::Pending && e["reason"] == "Renewal")?;
                 let at = integer(e, "at_ms")?;
                 let backoff = *REST_BACKOFF_MS
-                    .get(usize::from(r.scope.ordinal - 1))
+                    .get(usize::try_from(r.scope.ordinal - 1).map_err(|_| VerifyError::Source)?)
                     .ok_or(VerifyError::Source)?;
                 require(
                     at >= r
@@ -184,7 +184,7 @@ pub(crate) fn validate(
                     active_episode == Some(scope.episode)
                         && Some(gen) == generation
                         && scope.ordinal == epoch.2 + 1
-                        && scope.ordinal <= MAX_REST_READS
+                        && scope.ordinal <= u64::from(MAX_REST_READS)
                         && scope.deadline_ms == epoch.1
                         && issued >= epoch.0
                         && issued < scope.deadline_ms

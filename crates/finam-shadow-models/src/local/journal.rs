@@ -167,15 +167,33 @@ pub struct CommittedInput {
     pub revision: u64,
     pub result_ids: Vec<String>,
 }
+/// Numerical staging failed before any persistent write. Only this tagged
+/// category is instrument-local; unknown/SQL/readback errors stay shared.
+#[derive(Debug)]
+pub struct ModelStepFailure {
+    message: String,
+}
+impl std::fmt::Display for ModelStepFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for ModelStepFailure {}
 pub struct Journal {
     conn: Connection,
     manifest: Manifest,
+    // Owned immutable input, validated at create/open. Not a checkpoint cache.
+    manifest_sha: String,
     arms: BTreeMap<String, Arm>,
     revision: u64,
     chain: String,
     poisoned: bool,
 }
 impl Journal {
+    /// Exact replay generation binding; no numerical step or state mutation.
+    pub fn manifest_sha256(&self) -> Result<String> {
+        Ok(self.manifest_sha.clone())
+    }
     /// Pure initial state preview. Uses the exact same bootstrap as create,
     /// reopen causal replay and checkpoint validation; never opens a database.
     pub fn initial_states(manifest: &Manifest) -> Result<Vec<Value>> {
@@ -192,7 +210,18 @@ impl Journal {
         instrument: &str,
         sequence: u64,
     ) -> Result<Option<CommittedInput>> {
+        Ok(self.committed_inputs(instrument, &[sequence])?.remove(0))
+    }
+    /// One coherent SQL snapshot for a bounded delivery-prefix readback.
+    /// Every historical input/outcome is checked; each actual latest arm
+    /// checkpoint is checked once in THIS snapshot, never cached across reads.
+    pub fn committed_inputs(
+        &self,
+        instrument: &str,
+        sequences: &[u64],
+    ) -> Result<Vec<Option<CommittedInput>>> {
         ensure!(!self.poisoned, "ambiguous commit: reopen required");
+        ensure!(sequences.len() <= 101, "bounded input readback");
         let tx = self.conn.unchecked_transaction()?;
         let current: (u64, String) =
             tx.query_row("SELECT revision,chain FROM meta WHERE id=1", [], |r| {
@@ -202,6 +231,21 @@ impl Journal {
             current == (self.revision, self.chain.clone()),
             "stale readback: reopen required"
         );
+        let mut checked = std::collections::BTreeSet::new();
+        let rows = sequences
+            .iter()
+            .map(|s| self.committed_in(&tx, instrument, *s, &mut checked))
+            .collect::<Result<Vec<_>>>()?;
+        tx.commit()?;
+        Ok(rows)
+    }
+    fn committed_in(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        instrument: &str,
+        sequence: u64,
+        checked: &mut std::collections::BTreeSet<String>,
+    ) -> Result<Option<CommittedInput>> {
         let row: Option<(u64, String, String, String, String, i64)> = tx
             .query_row(
                 "SELECT revision,input,input_sha,previous_chain,chain,write_prepared_at_ms
@@ -220,7 +264,6 @@ impl Journal {
             )
             .optional()?;
         let Some((revision, text, sha, previous, chain, prepared)) = row else {
-            tx.commit()?;
             return Ok(None);
         };
         let candle: Candle = serde_json::from_str(&text)?;
@@ -230,8 +273,8 @@ impl Journal {
                 && candle.sha256()? == sha,
             "readback input index/hash"
         );
-        let outcomes = read_outcomes(&tx, revision)?;
-        let manifest_sha = self.manifest.sha256()?;
+        let outcomes = read_outcomes(tx, revision)?;
+        let manifest_sha = self.manifest_sha.clone();
         ensure!(
             outcomes.len() == 2
                 && outcomes.iter().all(|o| o.input_sha256 == sha
@@ -244,6 +287,9 @@ impl Journal {
             "readback chain"
         );
         for o in &outcomes {
+            if !checked.insert(o.arm.clone()) {
+                continue;
+            }
             let expected_arm = self.arms.get(&o.arm).context("readback unknown arm")?;
             let (symbol,seq,cp,cp_sha,state,state_sha): (String,u64,Vec<u8>,String,String,String) = tx.query_row(
                 "SELECT instrument,source_sequence,checkpoint,checkpoint_sha,state,state_sha FROM arms WHERE id=?1",
@@ -283,7 +329,7 @@ impl Journal {
                     && latest_input.sha256()? == latest_sha,
                 "readback latest input identity/hash"
             );
-            let latest_pair = read_outcomes(&tx, latest_revision)?;
+            let latest_pair = read_outcomes(tx, latest_revision)?;
             ensure!(
                 latest_pair.len() == 2
                     && latest_pair.iter().all(|p| p.input_sha256 == latest_sha
@@ -324,7 +370,6 @@ impl Journal {
             revision,
             result_ids: outcomes.into_iter().map(|o| o.result_id).collect(),
         };
-        tx.commit()?;
         Ok(Some(record))
     }
     /// A new file only. A failed create is not silently erased or reused.
@@ -388,6 +433,7 @@ impl Journal {
         }
         Ok(Self {
             conn,
+            manifest_sha: manifest.sha256()?,
             manifest,
             arms,
             revision: 0,
@@ -529,6 +575,7 @@ impl Journal {
         conn.execute_batch("COMMIT")?;
         Ok(Self {
             conn,
+            manifest_sha: manifest.sha256()?,
             manifest,
             arms,
             revision,
@@ -587,12 +634,11 @@ impl Journal {
             .filter(|(_, a)| a.instrument == candle.instrument)
             .map(|(id, a)| (id.clone(), a.clone()))
             .collect();
-        let outcomes = stage(
-            &mut staged,
-            &self.manifest,
-            &candle,
-            &self.manifest.sha256()?,
-        )?;
+        let outcomes =
+            stage(&mut staged, &self.manifest, &candle, &self.manifest_sha).map_err(|error| {
+                let message = error.to_string();
+                error.context(ModelStepFailure { message })
+            })?;
         let next = revision + 1;
         let prepared = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
         let chain = hash(&(&head, next, &input_sha, &outcomes, prepared))?;
@@ -680,7 +726,7 @@ impl Journal {
         }
         drop(rows);
         drop(statement);
-        let value = json!({"schema":VERSION,"manifest_sha256":self.manifest.sha256()?,"revision":self.revision,
+        let value = json!({"schema":VERSION,"manifest_sha256":self.manifest_sha,"revision":self.revision,
             "chain_sha256":self.chain,"evidence":"declared_clock_replay","states":states,"results":results,"inputs":inputs,
             "observed_clean_session":false,"order_emission_allowed":false,"external_delivery_exactly_once":false,
             "operational_activation":false});

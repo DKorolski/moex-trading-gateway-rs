@@ -16,7 +16,7 @@ fn v7_r1_reader_binds_failed_receipt_to_request_and_rejects_forged_renewal() {
     let request = |ordinal: u8, serial: u64, at: i64| {
         let scope = RecoveryRequestScope {
             episode: 1,
-            ordinal,
+            ordinal: u64::from(ordinal),
             deadline_ms: episode_deadline,
         };
         let deadline = (at + 5000).min(episode_deadline);

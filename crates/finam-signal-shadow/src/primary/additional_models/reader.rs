@@ -378,12 +378,12 @@ fn check_projection(c: &Candle, i: ShadowInstrument, config: &str) -> Result<()>
     Ok(())
 }
 
-pub(super) type Preparation = (
+pub(crate) type Preparation = (
     super::Plan,
     BTreeMap<ShadowInstrument, String>,
     BTreeMap<ShadowInstrument, crate::primary::calendar::AdmittedCalendar>,
 );
-pub(super) fn check_preparation(prep: &Value, manifest: &Manifest) -> Result<Preparation> {
+pub(crate) fn check_preparation(prep: &Value, manifest: &Manifest) -> Result<Preparation> {
     ensure!(
         prep["schema"] == "finam.shadow.usd-ri.preparation.v1"
             && prep["implementation_sha256"] == super::implementation()

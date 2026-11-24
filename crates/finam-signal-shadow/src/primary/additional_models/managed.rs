@@ -35,7 +35,7 @@ use std::{
 
 pub mod reader;
 #[cfg(test)]
-pub(super) mod tests;
+pub(crate) mod tests;
 
 pub(crate) enum Input<'a> {
     Canonical(AdmittedCanonicalM10),
@@ -43,14 +43,14 @@ pub(crate) enum Input<'a> {
     Ws(WsRecoveryInput),
 }
 impl Input<'_> {
-    fn projection(&self) -> Projection<'_> {
+    pub(crate) fn projection(&self) -> Projection<'_> {
         match self {
             Self::Canonical(i) => Projection::Canonical(i),
             Self::Rest(i, s) => Projection::Rest(i, s),
             Self::Ws(i) => Projection::Ws(i),
         }
     }
-    fn validate(&self, p: &mut PrimaryProcessor) -> Result<()> {
+    pub(crate) fn validate(&self, p: &mut PrimaryProcessor) -> Result<()> {
         let now = crate::timing::now_ms();
         match self {
             Self::Canonical(i) => p.validate_pending_admission(i, now),
@@ -59,7 +59,7 @@ impl Input<'_> {
         }
         .map_err(|e| anyhow::anyhow!("native admission: {e:?}"))
     }
-    fn advance(self, p: &mut PrimaryProcessor, now: i64) -> Result<()> {
+    pub(crate) fn advance(self, p: &mut PrimaryProcessor, now: i64) -> Result<()> {
         match self {
             Self::Canonical(i) => p.committed(i, now),
             Self::Rest(i, _) => p.recovered(i, now),

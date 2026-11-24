@@ -167,6 +167,7 @@ struct Version {
 /// One instrument/frontier, independent of number of future runtime consumers.
 /// Until runner/session integration is complete this core is OFFLINE ONLY.
 pub struct PrimaryProcessor {
+    independent_md: bool,
     instrument: InstrumentId,
     source_instrument: broker_finam::ShadowInstrument,
     pub(super) policy: PrimaryPolicy,
@@ -214,6 +215,21 @@ pub struct PrimaryProcessor {
 }
 
 impl PrimaryProcessor {
+    pub(crate) fn independent_md(&self) -> bool {
+        self.independent_md
+    }
+    #[cfg(feature = "models-bridge")]
+    pub(crate) fn enable_independent_md(&mut self) -> Result<(), PrimaryError> {
+        if self.next != 0 || self.in_flight.is_some() {
+            return Err(PrimaryError::Configuration);
+        }
+        self.independent_md = true;
+        Ok(())
+    }
+    #[cfg(feature = "models-bridge")]
+    pub(crate) fn committed_source_hash(&self, label: i64) -> Option<&str> {
+        self.committed_sources.get(&label).map(String::as_str)
+    }
     pub(crate) fn consistent_sources(&self) -> bool {
         self.policy.consistent_sources()
     }
@@ -494,6 +510,7 @@ impl PrimaryProcessor {
             recovery_pending: None,
             recovery_request_serial: 0,
             run_deadline_ms: i64::MAX,
+            independent_md: false,
             counters: Counters::default(),
             last_live_data: None,
             physical_owner: None,

@@ -214,7 +214,10 @@ fn no_resume_and_exact_account_validation_precede_any_network_work() {
         assert!(!text.contains("SYNTHETIC_NON_CREDENTIAL") && !text.contains(f::ACCOUNT));
     });
 }
-fn http_source(i: ShadowInstrument, plan: &ClosedM1RequestPlan) -> AdmittedClosedM1Snapshot {
+pub(crate) fn http_source(
+    i: ShadowInstrument,
+    plan: &ClosedM1RequestPlan,
+) -> AdmittedClosedM1Snapshot {
     let price = if i == ShadowInstrument::Riz6 {
         "103000"
     } else {
