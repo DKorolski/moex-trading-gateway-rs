@@ -53,15 +53,25 @@ fn timed_out_artifact_task_can_only_leave_unpublished_candidate_after_cleanup() 
 fn parent_drop_during_artifact_fsync_cannot_publish_completion() {
     exercise(Case::Artifact(ArtifactPhase::BeforeFsync, true));
 }
+pub(super) fn produce_unqualified_child() {
+    exercise(Case::Ack(AckPhase::AfterReadback, Change::Deadline));
+}
 fn exercise(case: Case) {
     with_fixture_clock(usd::T, || {
         let _scope = crate::timing::share_fixture_clock();
         let d = Dir::new();
-        let output = d.0.join("r1");
+        let external = std::env::var_os("FINAM_ENTRY_CHILD_OUTPUT");
+        let output = external
+            .as_ref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| d.0.join("r1"));
         let root = StopHandle::default();
-        let group = usd::prepared()
+        let mut group = usd::prepared()
             .into_separated(&output, root.clone())
             .unwrap();
+        if external.is_some() {
+            super::evidence::fixture_inputs(&mut group);
+        }
         let shared = group.shared.clone();
         let context = super::super::super::entry::context(&group).unwrap();
         let (send, reached) = std::sync::mpsc::channel();
@@ -269,7 +279,15 @@ fn exercise(case: Case) {
                             && result.artifact_writer_joined,
                         "{case:?}: {result:?}"
                     );
-                    let pin = result.completion.unwrap();
+                    let pin = result.completion.as_ref().unwrap().clone();
+                    if external.is_some() {
+                        use std::io::Write;
+                        let report =
+                            super::super::super::entry::finish(&output, context, result).unwrap();
+                        println!("{report}");
+                        std::io::stdout().flush().unwrap();
+                        return; // No semantic readback in the observer process.
+                    }
                     let proof = reader::inspect(&output, &pin).unwrap();
                     for lane in proof["lanes"].as_array().unwrap() {
                         assert_eq!(lane["consumer_slots"], 1);

@@ -102,6 +102,30 @@ fn frozen_executable_admission_can_explicitly_open_native_separated_without_lega
         assert_eq!(snapshot["full_session_qualified"], false);
     });
 }
+
+#[test]
+fn equivalent_frozen_json_keeps_same_manifest_but_distinct_retained_input_identity() {
+    with_fixture_clock(f::T, || {
+        let original = frozen(&draft());
+        let mut spaced = b" \n".to_vec();
+        spaced.extend_from_slice(&original);
+        let a = admitted(&original).unwrap();
+        let b = admitted(&spaced).unwrap();
+        assert_eq!(a.source.manifest, b.source.manifest);
+        let d = Dir::new();
+        let a = a
+            .into_separated(&d.0.join("a"), StopHandle::default())
+            .unwrap();
+        let b = b
+            .into_separated(&d.0.join("b"), StopHandle::default())
+            .unwrap();
+        let x = crate::primary::separated::entry::context(&a).unwrap();
+        let y = crate::primary::separated::entry::context(&b).unwrap();
+        assert_ne!(x["identity"]["inputs"], y["identity"]["inputs"]);
+        assert_ne!(x["run_id"], y["run_id"]);
+        assert!(!x.to_string().contains(f::ACCOUNT));
+    });
+}
 #[test]
 fn sparse_seed_keeps_nominal_m10_but_empty_m10_and_overlapping_snapshots_refuse() {
     with_fixture_clock(f::T, || {

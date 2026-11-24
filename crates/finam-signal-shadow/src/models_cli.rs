@@ -9,6 +9,7 @@ pub(super) fn handles(args: &[OsString]) -> bool {
         matches!(
             s,
             "validate-ws-primary-models"
+                | "verify-separated-evidence"
                 | "validate-separated-imoexf"
                 | "observe-separated-imoexf"
                 | "validate-separated-usd-ri"
@@ -44,6 +45,26 @@ pub(super) async fn run(args: &[OsString]) -> Result<u8, &'static str> {
         .first()
         .and_then(|s| s.to_str())
         .ok_or("models_command")?;
+    if command == "verify-separated-evidence" {
+        if args.len() != 4 {
+            return Err(
+                "usage: verify-separated-evidence OUTPUT EXTERNAL_CAPTURE EXPECTED_CAPTURE_SHA256",
+            );
+        }
+        let proof = finam_signal_shadow::primary::separated::evidence::inspect(
+            Path::new(&args[1]),
+            Path::new(&args[2]),
+            args[3].to_str().ok_or("capture_pin")?,
+        )
+        .map_err(|_| "separated_attested_verification_refused")?;
+        let code = if proof["all_lanes_qualified_prefix"] == true {
+            0
+        } else {
+            2
+        };
+        println!("{proof}");
+        return Ok(code);
+    }
     if matches!(
         command,
         "prepare-usd-ri-managed"
@@ -109,8 +130,8 @@ pub(super) async fn run(args: &[OsString]) -> Result<u8, &'static str> {
     if args.len() != if validate { 12 } else { 14 } {
         return Err("usage: {validate|observe}-ws-primary-models CONFIG REFERENCE MAPPING SEED_CALENDAR SEED MODEL_DAY RAW_CALENDAR ENTRY_PLAN MODELS_PLAN MODELS_HISTORY MODELS_CONTEXT_CALENDAR [READ_ONLY_SECRET_FILE NEW_OUTPUT_DIRECTORY]");
     }
-    let config = WsPrimaryConfig::parse(&read_bounded(Path::new(&args[1]), &mut 16384)?)
-        .map_err(|_| "models_config_invalid")?;
+    let config_bytes = read_bounded(Path::new(&args[1]), &mut 16384)?;
+    let config = WsPrimaryConfig::parse(&config_bytes).map_err(|_| "models_config_invalid")?;
     let mut budget = config.base.max_input_bytes.min(16 * 1024 * 1024);
     let reference = read_bounded(Path::new(&args[2]), &mut budget)?;
     let mapping = read_bounded(Path::new(&args[3]), &mut budget)?;
@@ -118,10 +139,10 @@ pub(super) async fn run(args: &[OsString]) -> Result<u8, &'static str> {
     let seed = read_bounded(Path::new(&args[5]), &mut budget)?;
     let model_day = read_bounded(Path::new(&args[6]), &mut budget)?;
     let raw_calendar = read_bounded(Path::new(&args[7]), &mut budget)?;
-    let plan = entry::Plan::parse(&read_bounded(Path::new(&args[8]), &mut 16384)?)
-        .map_err(|_| "models_entry_plan")?;
-    let model_plan = ModelPlan::parse(&read_bounded(Path::new(&args[9]), &mut 16384)?)
-        .map_err(|_| "models_plan_invalid")?;
+    let plan_bytes = read_bounded(Path::new(&args[8]), &mut 16384)?;
+    let plan = entry::Plan::parse(&plan_bytes).map_err(|_| "models_entry_plan")?;
+    let model_plan_bytes = read_bounded(Path::new(&args[9]), &mut 16384)?;
+    let model_plan = ModelPlan::parse(&model_plan_bytes).map_err(|_| "models_plan_invalid")?;
     let history = read_bounded(Path::new(&args[10]), &mut budget)?;
     let calendar = read_bounded(Path::new(&args[11]), &mut budget)?;
     let prepared = models_entry::prepare(
@@ -142,11 +163,34 @@ pub(super) async fn run(args: &[OsString]) -> Result<u8, &'static str> {
     )
     .map_err(|_| "models_input_admission")?;
     let receipt = prepared.receipt().map_err(|_| "models_admission_receipt")?;
+    let input_receipt = finam_signal_shadow::primary::separated::inputs::InputReceipt::new(
+        finam_signal_shadow::primary::separated::inputs::IMO_FILES
+            .into_iter()
+            .zip([
+                &config_bytes,
+                &reference,
+                &mapping,
+                &seed_calendar,
+                &seed,
+                &model_day,
+                &raw_calendar,
+                &plan_bytes,
+                &model_plan_bytes,
+                &history,
+                &calendar,
+            ])
+            .map(|(k, b)| (k.to_string(), finam_signal_shadow::seed::digest(b)))
+            .collect(),
+        receipt.clone(),
+    )
+    .map_err(|_| "models_input_receipt")?;
     if validate {
         println!(
             "{}",
             if separated {
-                self::separated::admission(receipt)
+                self::separated::admission(
+                    serde_json::to_value(&input_receipt).map_err(|_| "models_input_receipt")?,
+                )
             } else {
                 receipt
             }
@@ -175,9 +219,12 @@ pub(super) async fn run(args: &[OsString]) -> Result<u8, &'static str> {
     );
     let stop = StopHandle::default();
     if separated {
-        let group = prepared
+        let mut group = prepared
             .into_separated(Path::new(&args[13]), stop.clone())
             .map_err(|_| "separated_imoexf_open")?;
+        group
+            .record_entry_inputs(input_receipt)
+            .map_err(|_| "models_input_receipt")?;
         return self::separated::run(
             group,
             auth,

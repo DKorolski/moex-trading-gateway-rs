@@ -457,3 +457,28 @@ fn separated_usd_ri_commands_admit_inputs_before_ever_opening_a_credential() {
         assert!(!f.path.join("NO_SEPARATED_OUTPUT").exists());
     }
 }
+
+#[test]
+fn separated_evidence_verifier_is_file_only_and_feature_off_never_falls_back() {
+    let f = Fixture::new();
+    let out = Command::new(env!("CARGO_BIN_EXE_finam-signal-shadow"))
+        .arg("verify-separated-evidence")
+        .arg(f.path.join("missing-observation"))
+        .arg(f.path.join("missing-external-capture"))
+        .arg("0".repeat(64))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    #[cfg(feature = "models-bridge")]
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap().trim(),
+        "separated_attested_verification_refused"
+    );
+    #[cfg(not(feature = "models-bridge"))]
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap().trim(),
+        "models_feature_required"
+    );
+    assert!(!f.path.join("missing-observation").exists());
+}

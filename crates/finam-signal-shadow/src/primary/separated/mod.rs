@@ -26,6 +26,8 @@ use std::{
 };
 mod consumer;
 pub mod entry;
+pub mod evidence;
+pub mod inputs;
 mod producer;
 pub mod reader;
 mod recovery;
@@ -44,6 +46,9 @@ pub fn implementation_sha256() -> anyhow::Result<String> {
         include_bytes!("producer.rs"),
         include_bytes!("consumer.rs"),
         include_bytes!("entry.rs"),
+        include_bytes!("evidence.rs"),
+        include_bytes!("inputs.rs"),
+        include_bytes!("../../../../../scripts/finam_separated_capture.py"),
         include_bytes!("../../models_cli/separated.rs"),
         include_bytes!("recovery.rs"),
         include_bytes!("worker.rs"),
@@ -289,6 +294,7 @@ pub struct Separated {
     shared: Arc<Shared>,
     sources: Vec<SourceOwner>,
     output: std::path::PathBuf,
+    entry_inputs: Option<inputs::InputReceipt>,
 }
 impl Separated {
     pub(crate) fn create(
@@ -447,6 +453,7 @@ impl Separated {
             });
         }
         Ok(Self {
+            entry_inputs: None,
             shared,
             sources: owners,
             output: output.to_owned(),

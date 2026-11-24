@@ -44,7 +44,16 @@ pub(super) async fn run(args: &[OsString]) -> Result<u8, &'static str> {
                 println!(
                     "{}",
                     if separated {
-                        super::separated::admission(receipt)
+                        let input_receipt =
+                            finam_signal_shadow::primary::separated::inputs::InputReceipt::new(
+                                [("frozen_input".into(), pin.to_owned())].into(),
+                                receipt,
+                            )
+                            .map_err(|_| "usd_ri_input_receipt")?;
+                        super::separated::admission(
+                            serde_json::to_value(input_receipt)
+                                .map_err(|_| "usd_ri_input_receipt")?,
+                        )
                     } else {
                         receipt
                     }

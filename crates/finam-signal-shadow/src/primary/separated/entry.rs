@@ -7,13 +7,18 @@ pub async fn run(
     auth: Arc<crate::auth::AuthLifecycle>,
     clients: BTreeMap<ShadowInstrument, Arc<broker_finam::Stage8bP1fO2GetOnlyClientV1>>,
 ) -> anyhow::Result<Value> {
+    ensure!(
+        group.entry_inputs.is_some(),
+        "operational input receipt required"
+    );
     let output = group.output.clone();
     let context = context(&group)?;
     let finished = group.run(auth, clients).await?;
     finish(&output, context, finished)
 }
 
-pub(super) fn context(group: &Separated) -> anyhow::Result<Value> {
+/// Non-authorizing identity/diagnostics. Does not create a Pin or start IO.
+pub fn context(group: &Separated) -> anyhow::Result<Value> {
     let bindings = group
         .shared
         .bindings
@@ -23,12 +28,21 @@ pub(super) fn context(group: &Separated) -> anyhow::Result<Value> {
             "deadline_ms":b.deadline})
         })
         .collect::<Vec<_>>();
-    // Fresh directory admission already prevents reuse. Hash, never print,
-    // the local path. Identity is not a secret and grants no authorization.
-    let identity = json!({"mode":"separated_md_model_v1","manifest_sha256":group.shared.manifest.sha256()?,
-        "bindings":bindings,"started_at_ms":crate::timing::now_ms(),"process_id":std::process::id(),
-        "output_path_sha256":crate::seed::digest(group.output.as_os_str().as_encoded_bytes())});
-    Ok(json!({"run_id":crate::seed::digest(&serde_json::to_vec(&identity)?),"identity":identity}))
+    // Stable pre-launch identity, independently computable by the collector.
+    // PID/time/path are diagnostics, NOT observer-chosen run authorization.
+    let identity = json!({"schema":"finam.shadow.separated-run-identity.v1",
+        "capture_kind":if cfg!(test){"synthetic_subprocess"}else{"native_systemd"},
+        "collector_sha256":evidence::collector_sha256(),
+        "mode":"separated_md_model_v1","generation":group.shared.manifest.generation,
+        "manifest_sha256":group.shared.manifest.sha256()?,"bindings":bindings,
+        "inputs":group.entry_inputs.as_ref().map(|r|&r.inputs),
+        "elf_sha256":inputs::executable_sha256(&std::env::current_exe()?)?});
+    Ok(
+        json!({"run_id":crate::seed::digest(&serde_json::to_vec(&identity)?),"identity":identity,
+        "input_receipt_sha256":group.entry_inputs.as_ref().map(|r|r.sha256()).transpose()?,
+        "started_at_ms":crate::timing::now_ms(),"process_id":std::process::id(),
+        "output_path_sha256":crate::seed::digest(group.output.as_os_str().as_encoded_bytes())}),
+    )
 }
 
 pub(super) fn finish(output: &Path, context: Value, finished: Finished) -> anyhow::Result<Value> {

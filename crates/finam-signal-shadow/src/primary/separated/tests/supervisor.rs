@@ -9,6 +9,7 @@ use tokio_tungstenite::{
     WebSocketStream,
 };
 mod adapter;
+mod evidence;
 mod joint;
 mod r1;
 type Clients = Arc<Mutex<BTreeMap<ShadowInstrument, std::collections::VecDeque<Socket>>>>;
@@ -179,9 +180,13 @@ fn supervised_case(block_model: bool, imo: bool, full: bool) {
     with_fixture_clock(t, || {
         let _clock = crate::timing::share_fixture_clock();
         let d = Dir::new();
-        let output = d.0.join("supervised");
+        let external = std::env::var_os("FINAM_ENTRY_CHILD_OUTPUT");
+        let output = external
+            .as_ref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| d.0.join("supervised"));
         let root = StopHandle::default();
-        let group = if imo {
+        let mut group = if imo {
             let (p, h, c) = crate::primary::models_entry::tests::inputs(&f);
             crate::primary::models_entry::tests::prepare_fixture(&f, p, &h, &c)
                 .unwrap()
@@ -196,6 +201,9 @@ fn supervised_case(block_model: bool, imo: bool, full: bool) {
             .into_separated(&output, root.clone())
             .unwrap()
         };
+        if external.is_some() {
+            evidence::fixture_inputs(&mut group);
+        }
         let instruments = group.shared.bindings.keys().copied().collect::<Vec<_>>();
         let entry_context = super::super::entry::context(&group).unwrap();
         let count = instruments.len();
@@ -342,7 +350,7 @@ fn supervised_case(block_model: bool, imo: bool, full: bool) {
                 "{finished:?}"
             );
             let pin = finished.completion.as_ref().unwrap().clone();
-            if !full {
+            if !full || external.is_some() {
                 let result = super::super::entry::finish(&output, entry_context.clone(), finished).unwrap();
                 assert_eq!(result["exit_code"], 2);
                 assert_eq!(result["status"], "SEPARATED_JOINED_SNAPSHOT");
@@ -355,6 +363,11 @@ fn supervised_case(block_model: bool, imo: bool, full: bool) {
                 assert_eq!(record["context"]["identity"]["bindings"].as_array().unwrap().len(), count);
                 assert_eq!(record["matching_readback_performed"], false);
                 assert!(!output.join("completion.json").exists());
+                if external.is_some() {
+                    use std::io::Write;
+                    println!("{result}");std::io::stdout().flush().unwrap();
+                    return; // Exited-process verifier owns semantic readback.
+                }
             }
             let before = reader::file_pins(&output).unwrap();
             let inspected = reader::inspect(&output, &pin).unwrap();
@@ -375,7 +388,7 @@ fn supervised_case(block_model: bool, imo: bool, full: bool) {
             }
             assert_eq!(reader::file_pins(&output).unwrap(), before);
             assert_eq!(inspected["full_session_qualified"], false);
-            if !full {
+            if !full && external.is_none() {
                 assert_rehashed_refusals(&output, &pin);
             }
         });

@@ -131,9 +131,18 @@ struct BindingDto {
     calendar_sha256: String,
 }
 pub fn inspect(output: &Path, expected: &Pin) -> anyhow::Result<Value> {
+    inspect_facts(output, &expected.sha256, expected.bytes, &expected.stop)
+}
+// The offline caller supplies externally attested FACTS, never a minted Pin.
+pub(super) fn inspect_facts(
+    output: &Path,
+    sha: &str,
+    size: u64,
+    stop: &StopWitness,
+) -> anyhow::Result<Value> {
     let bytes = read(&output.join("completion.candidate.json"), 2 * 1024 * 1024)?;
     ensure!(
-        expected.bytes == bytes.len() as u64 && expected.sha256 == crate::seed::digest(&bytes),
+        size == bytes.len() as u64 && sha == crate::seed::digest(&bytes),
         "completion external pin"
     );
     let done: Completion =
@@ -150,13 +159,13 @@ pub fn inspect(output: &Path, expected: &Pin) -> anyhow::Result<Value> {
         "completion schema/joins/closed surfaces"
     );
     done.stop.validate()?;
-    expected.stop.validate()?;
+    stop.validate()?;
     ensure!(
-        expected.stop.requested_at_ms == done.stop.requested_at_ms
-            && expected.stop.reason == done.stop.reason
-            && expected.stop.budget_ms == done.stop.budget_ms
-            && expected.stop.joined_at_ms >= done.stop.joined_at_ms
-            && expected.stop.elapsed_ms >= done.stop.elapsed_ms,
+        stop.requested_at_ms == done.stop.requested_at_ms
+            && stop.reason == done.stop.reason
+            && stop.budget_ms == done.stop.budget_ms
+            && stop.joined_at_ms >= done.stop.joined_at_ms
+            && stop.elapsed_ms >= done.stop.elapsed_ms,
         "actual parent artifact join witness"
     );
     ensure!(
@@ -188,7 +197,7 @@ pub fn inspect(output: &Path, expected: &Pin) -> anyhow::Result<Value> {
     );
     Ok(result)
 }
-fn events(bytes: &[u8]) -> anyhow::Result<Vec<Value>> {
+pub(super) fn events(bytes: &[u8]) -> anyhow::Result<Vec<Value>> {
     ensure!(bytes.last() == Some(&b'\n'), "control partial row");
     let mut head = "0".repeat(64);
     let mut rows = Vec::new();
@@ -233,6 +242,19 @@ fn verify(
     let mut seen = std::collections::BTreeSet::new();
     let mut lanes = Vec::new();
     for row in &events[1..events.len() - 1] {
+        if row["kind"] == "entry_input_receipt" {
+            let receipt: inputs::InputReceipt = serde_json::from_value(row["data"].clone())?;
+            receipt.validate()?;
+            ensure!(
+                events
+                    .iter()
+                    .filter(|r| r["kind"] == "entry_input_receipt")
+                    .count()
+                    == 1,
+                "one entry input receipt"
+            );
+            continue;
+        }
         ensure!(
             matches!(
                 row["kind"].as_str(),

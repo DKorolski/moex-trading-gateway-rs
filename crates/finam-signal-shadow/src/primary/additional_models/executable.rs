@@ -211,7 +211,13 @@ impl Admitted {
         output: &Path,
         stop: StopHandle,
     ) -> Result<crate::primary::separated::Separated> {
-        self.source.into_separated(output, stop)
+        let receipt = self.receipt()?;
+        let inputs = [("frozen_input".into(), self.input_sha256.clone())].into();
+        let mut group = self.source.into_separated(output, stop)?;
+        group.record_entry_inputs(crate::primary::separated::inputs::InputReceipt::new(
+            inputs, receipt,
+        )?)?;
+        Ok(group)
     }
     pub fn account_id(&self) -> &str {
         &self.account
