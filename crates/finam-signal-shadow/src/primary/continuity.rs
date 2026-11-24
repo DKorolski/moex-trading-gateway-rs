@@ -200,6 +200,17 @@ impl ContinuityGate {
     pub fn healthy(&self) -> bool {
         !self.snapshot().lost
     }
+    /// Short in-memory epoch sample/transition only. Never IO or computation.
+    #[cfg(feature = "models-bridge")]
+    pub(crate) fn with_snapshot<T>(&self, work: impl FnOnce(Snapshot) -> T) -> T {
+        let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        work(Snapshot {
+            generation: s.generation,
+            revision: s.revision,
+            lost: s.lost,
+            failure: s.failure.clone(),
+        })
+    }
     /// Linearize the short native live advance with a physical generation fault.
     /// No SQL, log IO, network or model callback belongs inside this fence.
     #[cfg(feature = "models-bridge")]

@@ -35,6 +35,7 @@ pub fn implementation_sha256() -> Result<String> {
         include_bytes!("arms.rs"),
         include_bytes!("journal.rs"),
         include_bytes!("inbox.rs"),
+        include_bytes!("inbox/ack.rs"),
     ];
     hash(&(
         VERSION,

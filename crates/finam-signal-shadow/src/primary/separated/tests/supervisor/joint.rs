@@ -2,7 +2,7 @@
 //! Declared generated prices, not retimestamped provider observations.
 use super::*;
 
-async fn handshake(peer: &mut Peer) {
+pub(super) async fn handshake(peer: &mut Peer) {
     peer.send(Message::Text(
         r#"{"type":"EVENT","eventInfo":{"event":"HANDSHAKE_SUCCESS"}}"#.into(),
     ))
@@ -20,7 +20,7 @@ async fn handshake(peer: &mut Peer) {
     .await
     .unwrap();
 }
-async fn replacement(clients: &Clients, i: ShadowInstrument) -> Peer {
+pub(super) async fn replacement(clients: &Clients, i: ShadowInstrument) -> Peer {
     let (a, b) = tokio::io::duplex(512 * 1024);
     let client = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
     clients

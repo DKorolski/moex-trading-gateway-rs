@@ -109,8 +109,11 @@ reseals or upgrades that bounded attempt. At EOD the parent does not overwrite
 the native actor's EOD trigger with a racing operator STOP. No extra market
 callback time is granted.
 
-After joins a bounded artifact writer pins the manifest, canonical inbox,
-model SQLite and control log. The new read-only component verifier independently
+After source/model joins a bounded artifact writer STAGES pins of the manifest,
+canonical inbox, model SQLite and control log. It can write only an unpublished
+candidate. The parent issues an opaque out-of-band Pin only after actual artifact
+task join within the same STOP budget. No completion.json is published.
+The new read-only component verifier independently
 reconstructs model SQL, checks source append/readback/advance and consumer
 ACK-last, original receipt bytes/OHLCV/clocks, returned source facts and stop
 witness. It rechecks all byte pins after inspection. Model-day/EOD results are
@@ -177,3 +180,41 @@ restart, installation or full-day run is authorized by this source document.
 24 November is not a committed start date. Session credit remains per model
 and instrument, based on real EOD/input quality; historical replay is not an
 observed clean session or current ALOR parity.
+
+## R1 corrections after independent source review of d6abd583
+
+Attempt assignment and successful subscription are distinct frontiers. A failed
+attempt before SUBSCRIBE consumes its assigned generation. The reader checks
+exact episode/attempt preparation, failure and bound lineage, not SUBSCRIBE
+count or merely an increasing generation. Reused data-only transport is an
+explicit native event; it invents neither a new generation nor a SUBSCRIBE.
+
+Canonical inbox schema v2 stores an ACK intent/outbox atomically with its
+delivery/cursor. The intent captures the short native generation/revision fence
+and the ORIGINAL deadline. No physical gate is held over SQLite/fsync. Actual
+ACK commit plus exact readback completes before a second short native fence
+captures completion clocks and reconciles the already durable cursor. This is
+the authoritative qualification point, not a precommit guard timestamp.
+Qualified completion advances the lifecycle at that point; Close/STOP/late or
+ambiguous completion is explicitly terminal/nonqualified, never a late LIVE
+delivery. The immutable outbox outcome records that fact; its later persistence
+and optional control-log materialization are not a second model admission.
+If a crash loses the outcome, the pending durable ACK remains nonqualified.
+The model SQL result is never repeated or rolled back to hide the ACK.
+
+The reader distinguishes durable consumer slots from qualified consumer slots.
+Missing materialization of a durable outbox fact cannot invalidate a healthy
+peer. Missing/pending or terminal outcomes cannot grant semantic EOD, READY or
+restart. Old R0 inbox files are not migrated/adopted by this source change.
+
+The artifact worker has no final-publication authority. It may leave
+completion.candidate.json marked UNPUBLISHED_CANDIDATE, including on timeout or
+parent cancellation. Only the parent can construct the non-deserializable Pin,
+with a STOP witness sampled AFTER artifact task join. Late cleanup never issues
+a Pin or an official completion marker; there is no filesystem publication step
+after that parent decision. A candidate digest by itself is not an authority.
+
+Producer log/fsync IO is outside the physical continuity gate. A short native
+advance is followed by durable event IO, then a short lifecycle reconciliation.
+If Close/STOP wins while IO is delayed, the native/source fact is retained,
+without granting model readiness or another callback.

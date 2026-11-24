@@ -21,6 +21,7 @@ use tokio::{
 };
 
 pub(super) enum Operation {
+    ReusedTransport(super::reconnect::Snapshot),
     CloseDiagnostic(crate::socket::primary::CloseDiagnostic),
     BeginRecovery(crate::socket::primary::Failure),
     BeginDataRecovery(crate::socket::primary::Failure),
@@ -88,6 +89,15 @@ struct Core {
 }
 impl Core {
     fn step(&mut self, op: Operation) -> Result<Update, Cause> {
+        if let Operation::ReusedTransport(audit) = op {
+            if !self.owner.processor.independent_md() {
+                return Err(Cause::Binding);
+            }
+            self.owner
+                .event(serde_json::json!({"event":"md_recovery_transport_reused","audit":audit}))
+                .map_err(Cause::Coordinator)?;
+            return Ok(self.update());
+        }
         let data_only = matches!(&op, Operation::BeginDataRecovery(_));
         if let Operation::CloseDiagnostic(diagnostic) = op {
             if !self.owner.processor.independent_md() {
@@ -250,7 +260,20 @@ impl Core {
                     self.run_deadline_ms,
                 )
                 .map_err(Cause::Coordinator)?;
-                self.owner.event(serde_json::json!({"event":"primary_recovery_attempt_prepared","generation":generation,"continuity_revision":self.expected_revision})).map_err(Cause::Coordinator)?;
+                let mut prepared = serde_json::json!({"event":"primary_recovery_attempt_prepared","generation":generation,"continuity_revision":self.expected_revision});
+                if self.owner.processor.independent_md() {
+                    let audit = self
+                        .recovery_budget
+                        .last_audit()
+                        .ok_or(Cause::Binding)?
+                        .snapshot();
+                    if audit.generation != generation || audit.attempt == 0 {
+                        return Err(Cause::Binding);
+                    }
+                    prepared["episode"] = serde_json::json!(audit.episode);
+                    prepared["attempt"] = serde_json::json!(audit.attempt);
+                }
+                self.owner.event(prepared).map_err(Cause::Coordinator)?;
                 return Ok(self.update());
             }
             Operation::RecoveryPlan(cutover) => {
@@ -556,7 +579,8 @@ impl Core {
             Operation::Final(_) => unreachable!(),
             Operation::Finalize(_)
             | Operation::DrainAudit(_, _)
-            | Operation::CloseDiagnostic(_) => unreachable!(),
+            | Operation::CloseDiagnostic(_)
+            | Operation::ReusedTransport(_) => unreachable!(),
             Operation::BeginRecovery(_)
             | Operation::BeginDataRecovery(_)
             | Operation::RecoveryFailure { .. }

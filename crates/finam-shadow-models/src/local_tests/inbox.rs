@@ -320,6 +320,200 @@ fn split_claim_releases_ingress_and_repeated_ack_is_readback_only() {
     assert_eq!(journal.export().unwrap(), before);
     assert_eq!(before["revision"], 1);
 }
+fn ack_intent(c: &Candle) -> crate::local::inbox::AckIntent {
+    use crate::local::inbox::*;
+    AckIntent {
+        epoch: AckEpoch {
+            generation: 1,
+            revision: 0,
+        },
+        started: AckPoint {
+            at_ms: c.end_ms + 1100,
+            mono_ms: 100,
+        },
+        deadline_ms: c.end_ms + 1901,
+    }
+}
+#[test]
+fn ack_outbox_is_atomic_with_cursor_survives_reopen_and_cannot_be_upgraded_from_late() {
+    use crate::local::inbox::*;
+    let t = Temp::new();
+    let m = manifest();
+    let path = t.0.join("inbox.sqlite");
+    let mut inbox = Inbox::create(&path, m.clone()).unwrap();
+    let mut journal = Journal::create(&t.db(), m.clone()).unwrap();
+    let c = event(&m, 2, 0);
+    inbox.append_declared(c.clone()).unwrap();
+    let applied = inbox
+        .prepare_delivery(&journal, "RIZ6")
+        .unwrap()
+        .unwrap()
+        .apply(&mut journal)
+        .unwrap();
+    let before = journal.export().unwrap();
+    inbox
+        .acknowledge_observed(
+            &journal,
+            applied,
+            |_| Ok(ack_intent(&c)),
+            |phase| {
+                let read = rusqlite::Connection::open_with_flags(
+                    &path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap();
+                let count = read
+                    .query_row("SELECT COUNT(*) FROM ack_outbox", [], |r| {
+                        r.get::<_, u64>(0)
+                    })
+                    .unwrap();
+                assert_eq!(
+                    count,
+                    if phase == AckPhase::BeforeCommit {
+                        0
+                    } else {
+                        1
+                    }
+                );
+            },
+        )
+        .unwrap();
+    drop(inbox);
+    let mut inbox = Inbox::open(&path, m.clone()).unwrap();
+    let pending = inbox
+        .ack_record("RIZ6", c.source_sequence)
+        .unwrap()
+        .unwrap();
+    assert!(pending.outcome.is_none() && !pending.qualified());
+    assert_eq!(inbox.frontiers("RIZ6").unwrap().consumed, c.source_sequence);
+    assert!(inbox.prepare_delivery(&journal, "RIZ6").unwrap().is_none());
+    assert_eq!(
+        journal.export().unwrap(),
+        before,
+        "no repeated model effect"
+    );
+    let outcome = AckOutcome {
+        status: AckStatus::Late,
+        completed: AckPoint {
+            at_ms: c.end_ms + 2001,
+            mono_ms: 1001,
+        },
+        observed_epoch: pending.intent.epoch.clone(),
+        continuity_proven: true,
+        stop_observed: false,
+    };
+    let terminal = inbox
+        .complete_ack("RIZ6", c.source_sequence, outcome.clone())
+        .unwrap();
+    assert!(!terminal.qualified());
+    assert_eq!(
+        inbox
+            .complete_ack("RIZ6", c.source_sequence, outcome)
+            .unwrap(),
+        terminal
+    );
+    let mut upgrade = terminal.outcome.clone().unwrap();
+    upgrade.status = AckStatus::Qualified;
+    upgrade.completed.at_ms = c.end_ms + 1200;
+    upgrade.completed.mono_ms = 200;
+    assert!(inbox
+        .complete_ack("RIZ6", c.source_sequence, upgrade)
+        .is_err());
+    let inspected = Inbox::inspect(&path, m).unwrap();
+    let row = inspected["lanes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["instrument"] == "RIZ6")
+        .unwrap();
+    assert_eq!(row["records"][0]["ack"]["outcome"]["status"], "Late");
+}
+#[cfg(unix)]
+#[test]
+fn ack_crash_child() {
+    use crate::local::inbox::*;
+    let Some(path) = std::env::var_os("FINAM_INBOX_ACK_CRASH_DIR") else {
+        return;
+    };
+    let path = PathBuf::from(path);
+    let m = manifest();
+    let mut inbox = Inbox::open(&path.join("inbox.sqlite"), m.clone()).unwrap();
+    let mut journal = Journal::open(&path.join("session.sqlite"), m.clone()).unwrap();
+    let c = event(&m, 2, 0);
+    let applied = inbox
+        .prepare_delivery(&journal, "RIZ6")
+        .unwrap()
+        .unwrap()
+        .apply(&mut journal)
+        .unwrap();
+    inbox
+        .acknowledge_observed(
+            &journal,
+            applied,
+            |_| Ok(ack_intent(&c)),
+            |phase| {
+                if phase == AckPhase::AfterCommit {
+                    std::fs::write(path.join("ack-durable"), b"cursor-and-intent-committed")
+                        .unwrap();
+                    std::fs::File::open(path.join("ack-durable"))
+                        .unwrap()
+                        .sync_all()
+                        .unwrap();
+                    std::fs::File::create(path.join("ack-ready-to-kill")).unwrap();
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    panic!("parent must SIGKILL after ACK commit before outcome");
+                }
+            },
+        )
+        .unwrap();
+}
+#[cfg(unix)]
+#[test]
+fn sigkill_after_ack_commit_keeps_pending_outbox_not_a_phantom_live_success() {
+    use std::{
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    let t = Temp::new();
+    let m = manifest();
+    let path = t.0.join("inbox.sqlite");
+    let mut inbox = Inbox::create(&path, m.clone()).unwrap();
+    let journal = Journal::create(&t.db(), m.clone()).unwrap();
+    let c = event(&m, 2, 0);
+    inbox.append_declared(c.clone()).unwrap();
+    drop(inbox);
+    drop(journal);
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "local_tests::inbox::ack_crash_child"])
+        .env("FINAM_INBOX_ACK_CRASH_DIR", &t.0)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let limit = Instant::now() + Duration::from_secs(15);
+    while !t.0.join("ack-ready-to-kill").exists() {
+        if Instant::now() > limit || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("ACK child did not reach commit frontier");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(status.signal(), Some(9));
+    let inbox = Inbox::open(&path, m.clone()).unwrap();
+    let journal = Journal::open(&t.db(), m).unwrap();
+    let ack = inbox
+        .ack_record("RIZ6", c.source_sequence)
+        .unwrap()
+        .unwrap();
+    assert!(ack.outcome.is_none() && !ack.qualified());
+    assert_eq!(inbox.frontiers("RIZ6").unwrap().consumed, c.source_sequence);
+    assert!(inbox.prepare_delivery(&journal, "RIZ6").unwrap().is_none());
+    assert_eq!(journal.export().unwrap()["revision"], 1);
+}
 #[test]
 fn foreign_inbox_claim_and_model_staging_failure_do_not_grant_ack() {
     let t = Temp::new();

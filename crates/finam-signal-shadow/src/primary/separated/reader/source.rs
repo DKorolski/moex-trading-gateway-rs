@@ -180,6 +180,7 @@ pub(super) fn validate(
     let key = serde_json::to_value(b.instrument)?;
     let events = transports(b, rows);
     let mut generation = 0u64;
+    let mut lineage = super::lineage::Lineage::default();
     let mut sent = 0i64;
     let mut clock = stamp(unique(&events, "primary_calendar_bound")?, "bound_at_ms")?;
     let mut sources = BTreeMap::new();
@@ -195,8 +196,10 @@ pub(super) fn validate(
         match kind {
             "transport" => {
                 let e = &d["event"];
+                lineage.event(e)?;
                 if e["event"] == "primary_subscription_sent" {
-                    generation = generation.checked_add(1).context("subscription counter")?;
+                    let first = generation == 0;
+                    generation = lineage.bound();
                     sent = stamp(e, "sent_at_ms")?;
                     ensure!(
                         e["generation"] == generation
@@ -205,7 +208,7 @@ pub(super) fn validate(
                             && sent <= clock,
                         "physical subscription lineage/auth"
                     );
-                    if generation == 1 {
+                    if first {
                         calendar
                             .validate_entry(sent)
                             .map_err(|e| anyhow::anyhow!("subscription entry: {e:?}"))?;
@@ -426,9 +429,7 @@ pub(super) fn validate(
                 && ep["md"]["data_deadline_ms"] == b.deadline
                 && stamp(ep, "deadline_ms")? <= b.deadline
                 && stamp(ep, "deadline_ms")? > stamp(ep, "fault_observed_at_ms")?
-                && ep["generation"]
-                    .as_u64()
-                    .is_some_and(|g| g > 0 && g <= generation),
+                && lineage.final_generation(ep),
             "recovery original fault/ordinal/clock identity"
         );
         if ep["transport_unresolved"] == false

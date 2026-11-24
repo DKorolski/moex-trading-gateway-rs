@@ -15,8 +15,17 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+mod ack;
+pub use ack::{AckEpoch, AckIntent, AckOutcome, AckPoint, AckRecord, AckStatus};
+/// Observation/fault-injection cuts. No callback here grants native admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AckPhase {
+    BeforeCommit,
+    AfterCommit,
+    AfterReadback,
+}
 
-const SCHEMA: &str = "finam.shadow.canonical-inbox.v1";
+const SCHEMA: &str = "finam.shadow.canonical-inbox.v2";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frontiers {
     pub ingested: u64,
@@ -155,7 +164,8 @@ impl Inbox {
                     .optional()?;
                 records.push(
                     serde_json::json!({"candle":inbox.read(symbol,seq)?.context("prefix gap")?,
-                    "delivery":receipt.map(|r|serde_json::from_str::<Delivery>(&r)).transpose()?}),
+                    "delivery":receipt.map(|r|serde_json::from_str::<Delivery>(&r)).transpose()?,
+                    "ack":inbox.ack_record(symbol,seq)?}),
                 );
             }
             lanes.push(
@@ -186,6 +196,9 @@ impl Inbox {
             PRIMARY KEY(instrument,seq));
           CREATE TABLE deliveries(instrument TEXT NOT NULL, seq INTEGER NOT NULL, receipt TEXT NOT NULL,
             PRIMARY KEY(instrument,seq), FOREIGN KEY(instrument,seq) REFERENCES canonical(instrument,seq));
+          CREATE TABLE ack_outbox(instrument TEXT NOT NULL, seq INTEGER NOT NULL,
+            intent TEXT NOT NULL, outcome TEXT, PRIMARY KEY(instrument,seq),
+            FOREIGN KEY(instrument,seq) REFERENCES deliveries(instrument,seq));
         ")?;
         let manifest_sha = manifest.sha256()?;
         tx.execute(
@@ -397,6 +410,27 @@ impl Inbox {
         applied: AppliedDelivery,
         mut guard: impl FnMut(&Candle) -> Result<()>,
     ) -> Result<Delivery> {
+        self.acknowledge_inner(journal, applied, |c| guard(c).map(|()| None), |_| {})
+    }
+    /// The intent is inserted atomically with the durable cursor. No physical
+    /// mutex may span this transaction/readback. Complete its outcome later
+    /// using actual post-readback clocks, or leave an honest pending ACK.
+    pub fn acknowledge_observed(
+        &mut self,
+        journal: &Journal,
+        applied: AppliedDelivery,
+        mut guard: impl FnMut(&Candle) -> Result<AckIntent>,
+        observe: impl FnMut(AckPhase),
+    ) -> Result<Delivery> {
+        self.acknowledge_inner(journal, applied, |c| guard(c).map(Some), observe)
+    }
+    fn acknowledge_inner(
+        &mut self,
+        journal: &Journal,
+        applied: AppliedDelivery,
+        mut guard: impl FnMut(&Candle) -> Result<Option<AckIntent>>,
+        mut observe: impl FnMut(AckPhase),
+    ) -> Result<Delivery> {
         self.usable()?;
         ensure!(
             Arc::ptr_eq(&self.owner, &applied.pending.owner)
@@ -445,7 +479,10 @@ impl Inbox {
             return Ok(delivery);
         }
         ensure!(consumed == cursor, "concurrent consumer cursor");
-        guard(&candle)?;
+        let intent = guard(&candle)?;
+        if let Some(i) = &intent {
+            i.validate()?;
+        }
         tx.execute(
             "INSERT INTO deliveries VALUES(?1,?2,?3)",
             params![
@@ -458,10 +495,18 @@ impl Inbox {
             "UPDATE frontiers SET consumed=?2 WHERE instrument=?1",
             params![symbol, candle.source_sequence],
         )?;
+        if let Some(i) = intent {
+            tx.execute(
+                "INSERT INTO ack_outbox VALUES(?1,?2,?3,NULL)",
+                params![symbol, candle.source_sequence, serde_json::to_string(&i)?],
+            )?;
+        }
+        observe(AckPhase::BeforeCommit);
         if let Err(error) = tx.commit() {
             self.poisoned = true;
             return Err(error.into());
         }
+        observe(AckPhase::AfterCommit);
         let receipt: String = self.conn.query_row(
             "SELECT receipt FROM deliveries WHERE instrument=?1 AND seq=?2",
             params![symbol, candle.source_sequence],
@@ -472,7 +517,58 @@ impl Inbox {
                 && self.frontiers(symbol)?.consumed == candle.source_sequence,
             "consumer cursor readback"
         );
+        observe(AckPhase::AfterReadback);
         Ok(delivery)
+    }
+    pub fn ack_record(&self, symbol: &str, seq: u64) -> Result<Option<AckRecord>> {
+        self.usable()?;
+        let raw: Option<(String, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT intent,outcome FROM ack_outbox WHERE instrument=?1 AND seq=?2",
+                params![symbol, seq],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        raw.map(|(i, o)| {
+            let ack = AckRecord {
+                intent: serde_json::from_str(&i)?,
+                outcome: o.map(|s| serde_json::from_str(&s)).transpose()?,
+            };
+            ack.validate()?;
+            Ok(ack)
+        })
+        .transpose()
+    }
+    pub fn complete_ack(
+        &mut self,
+        symbol: &str,
+        seq: u64,
+        outcome: AckOutcome,
+    ) -> Result<AckRecord> {
+        let before = self.ack_record(symbol, seq)?.context("ACK intent absent")?;
+        outcome.validate(&before.intent)?;
+        if let Some(saved) = before.outcome {
+            ensure!(saved == outcome, "immutable ACK outcome");
+        } else {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            ensure!(tx.execute("UPDATE ack_outbox SET outcome=?3 WHERE instrument=?1 AND seq=?2 AND outcome IS NULL",
+                params![symbol,seq,serde_json::to_string(&outcome)?])?==1,"ACK outbox race");
+            if let Err(e) = tx.commit() {
+                self.poisoned = true;
+                return Err(e.into());
+            }
+        }
+        let ack = self
+            .ack_record(symbol, seq)?
+            .context("ACK outcome readback absent")?;
+        ensure!(
+            ack.outcome.as_ref() == Some(&outcome),
+            "ACK outcome readback"
+        );
+        Ok(ack)
     }
     fn verify_consumer(&self, journal: &Journal, symbol: &str) -> Result<()> {
         let mut stmt = self
@@ -583,6 +679,21 @@ impl Inbox {
                     == acks,
             "inbox extra canonical/delivery rows"
         );
+        let mut stmt = self.conn.prepare("SELECT instrument,seq FROM ack_outbox")?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))? {
+            let (symbol, seq) = row?;
+            ensure!(
+                seq <= self.frontiers(&symbol)?.consumed
+                    && self.read(&symbol, seq)?.is_some()
+                    && self.conn.query_row(
+                        "SELECT COUNT(*) FROM deliveries WHERE instrument=?1 AND seq=?2",
+                        params![symbol, seq],
+                        |r| r.get::<_, u64>(0)
+                    )? == 1
+                    && self.ack_record(&symbol, seq)?.is_some(),
+                "orphan ACK outbox"
+            );
+        }
         self.conn.execute_batch("COMMIT")?;
         Ok(())
     }

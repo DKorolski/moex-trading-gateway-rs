@@ -4,8 +4,9 @@ use super::supervisor::{Pin, SourceFacts, StopWitness};
 use super::*;
 use serde::Deserialize;
 mod facts;
+mod lineage;
 mod source;
-pub const SCHEMA: &str = "finam.shadow.separated-completion.v1";
+pub const SCHEMA: &str = "finam.shadow.separated-candidate.v2";
 const FILES: [&str; 4] = [
     "model-manifest.json",
     "canonical.sqlite",
@@ -55,10 +56,14 @@ pub(super) fn file_pins(output: &Path) -> anyhow::Result<Value> {
             .collect::<anyhow::Result<BTreeMap<_, _>>>()?,
     )?)
 }
-pub(super) fn write_completion(output: &Path, value: &Value) -> anyhow::Result<Pin> {
+pub(super) fn write_candidate(
+    output: &Path,
+    value: &Value,
+    observe: impl Fn(supervisor::ArtifactPhase),
+) -> anyhow::Result<supervisor::Candidate> {
     let bytes = serde_json::to_vec(value)?;
     ensure!(bytes.len() <= 2 * 1024 * 1024, "completion bound");
-    let path = output.join("completion.json");
+    let path = output.join("completion.candidate.json");
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -68,21 +73,35 @@ pub(super) fn write_completion(output: &Path, value: &Value) -> anyhow::Result<P
     }
     let mut file = options.open(&path)?;
     file.write_all(&bytes)?;
+    observe(supervisor::ArtifactPhase::BeforeFsync);
     file.sync_all()?;
     File::open(output)?.sync_all()?;
+    observe(supervisor::ArtifactPhase::AfterFsync);
     ensure!(
         read(&path, 2 * 1024 * 1024)? == bytes,
         "completion readback"
     );
-    Ok(Pin {
+    Ok(supervisor::Candidate {
         sha256: crate::seed::digest(&bytes),
         bytes: bytes.len() as u64,
+    })
+}
+#[cfg(test)]
+pub(super) fn write_completion(output: &Path, value: &Value) -> anyhow::Result<Pin> {
+    // Deliberately forged file-only authority for negative tests, not a native
+    // supervisor result. It NEVER creates an official completion marker.
+    let c = write_candidate(output, value, |_| {})?;
+    Ok(Pin {
+        sha256: c.sha256,
+        bytes: c.bytes,
+        stop: serde_json::from_value(value["stop"].clone())?,
     })
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Completion {
     schema: String,
+    artifact_publication: String,
     implementation_sha256: String,
     manifest_sha256: String,
     stop: StopWitness,
@@ -112,7 +131,7 @@ struct BindingDto {
     calendar_sha256: String,
 }
 pub fn inspect(output: &Path, expected: &Pin) -> anyhow::Result<Value> {
-    let bytes = read(&output.join("completion.json"), 2 * 1024 * 1024)?;
+    let bytes = read(&output.join("completion.candidate.json"), 2 * 1024 * 1024)?;
     ensure!(
         expected.bytes == bytes.len() as u64 && expected.sha256 == crate::seed::digest(&bytes),
         "completion external pin"
@@ -121,6 +140,7 @@ pub fn inspect(output: &Path, expected: &Pin) -> anyhow::Result<Value> {
         serde_json::from_value(crate::primary::json::parse(std::str::from_utf8(&bytes)?)?)?;
     ensure!(
         done.schema == SCHEMA
+            && done.artifact_publication == "UNPUBLISHED_CANDIDATE"
             && done.implementation_sha256 == implementation_sha256()?
             && done.model_worker_joined
             && done.source_tasks_joined
@@ -130,6 +150,15 @@ pub fn inspect(output: &Path, expected: &Pin) -> anyhow::Result<Value> {
         "completion schema/joins/closed surfaces"
     );
     done.stop.validate()?;
+    expected.stop.validate()?;
+    ensure!(
+        expected.stop.requested_at_ms == done.stop.requested_at_ms
+            && expected.stop.reason == done.stop.reason
+            && expected.stop.budget_ms == done.stop.budget_ms
+            && expected.stop.joined_at_ms >= done.stop.joined_at_ms
+            && expected.stop.elapsed_ms >= done.stop.elapsed_ms,
+        "actual parent artifact join witness"
+    );
     ensure!(
         done.sources.iter().all(|s| s.canonical <= 101),
         "source count bound"
@@ -154,7 +183,7 @@ pub fn inspect(output: &Path, expected: &Pin) -> anyhow::Result<Value> {
     let result = verify(&done, &manifest, &inbox, &models, &events)?;
     ensure!(
         file_pins(output)? == done.files
-            && read(&output.join("completion.json"), 2 * 1024 * 1024)? == bytes,
+            && read(&output.join("completion.candidate.json"), 2 * 1024 * 1024)? == bytes,
         "post-inspection immutable pins"
     );
     Ok(result)
@@ -183,7 +212,7 @@ fn events(bytes: &[u8]) -> anyhow::Result<Vec<Value>> {
         rows.first().is_some_and(|r| r["kind"] == "admission")
             && rows
                 .last()
-                .is_some_and(|r| r["kind"] == "supervisor_joined"),
+                .is_some_and(|r| r["kind"] == "source_model_joined"),
         "complete joined control"
     );
     Ok(rows)
@@ -282,7 +311,8 @@ fn verify(
             .context("inbox lane")?;
         let rows = lane["records"].as_array().context("inbox records")?;
         let consumed = lane["consumed"].as_u64().context("consumer cursor")?;
-        let source_slots = verify_lane(b, rows, consumed, models, events, done.stop.joined_at_ms)?;
+        let (source_slots, qualified_acks) =
+            verify_lane(b, rows, consumed, models, events, done.stop.joined_at_ms)?;
         let protocol_accounted =
             source::validate(b, &calendars[&b.instrument], source, rows, events, done)?;
         ensure!(
@@ -333,12 +363,13 @@ fn verify(
             .iter()
             .map(|s| {
                 json!({"arm":s["arm"],"semantic_eod_complete":eod && source_slots==101
-            && consumed==b.seed_len+101 && s["ready"]==true && s["full_grid_flat"]==true,
+            && consumed==b.seed_len+101 && qualified_acks==101 && s["ready"]==true && s["full_grid_flat"]==true,
             "observed_clean_session":false})
             })
             .collect::<Vec<_>>();
         lanes.push(json!({"instrument":b.instrument,"source_slots":source_slots,
             "calendar_verified":true,"source_protocol_accounted":protocol_accounted,
+            "qualified_consumer_slots":qualified_acks,"unqualified_or_pending_acks":consumed-b.seed_len-qualified_acks,
             "consumer_slots":consumed-b.seed_len,"md_eod_complete":eod && source_slots==101,"models":arms}));
     }
     ensure!(
@@ -403,9 +434,10 @@ fn verify_lane(
     models: &Value,
     events: &[Value],
     joined_at_ms: i64,
-) -> anyhow::Result<u64> {
+) -> anyhow::Result<(u64, u64)> {
     use finam_shadow_models::local::contract::Candle;
     let key = serde_json::to_value(b.instrument)?;
+    let mut qualified_acks = 0u64;
     let advances = events
         .iter()
         .filter(|e| e["kind"] == "md_source_advanced" && e["data"]["instrument"] == key)
@@ -527,36 +559,51 @@ fn verify_lane(
                         && e["data"]["sequence"] == c.source_sequence
                 })
                 .collect::<Vec<_>>();
-            ensure!(
-                cursor.len() == 1
-                    && cursor[0]["data"]["receipt"] == *ack
-                    && cursor[0]["sequence"].as_u64() > advances[n]["sequence"].as_u64(),
-                "XACK-last causal order"
-            );
-            let at = cursor[0]["data"]["at_ms"]
-                .as_i64()
-                .context("consumer clock")?;
+            let fact: finam_shadow_models::local::inbox::AckRecord =
+                serde_json::from_value(row["ack"].clone())
+                    .context("durable native ACK outbox absent")?;
+            fact.validate()?;
             let due = if n == 100 {
                 b.eod_ms
             } else {
                 c.end_ms + 2000 - b.uncertainty_ms as i64 + 1
             };
-            let recorded = cursor[0]["data"]["recorded_at_ms"]
-                .as_i64()
-                .context("cursor record clock")?;
             ensure!(
-                at >= c.durable_ms
-                    && at
+                fact.intent.deadline_ms == due.min(b.deadline)
+                    && fact.intent.started.at_ms >= c.durable_ms
+                    && fact.intent.started.at_ms
                         >= advances[n]["data"]["at_ms"]
                             .as_i64()
-                            .context("source advance clock")?
-                    && recorded >= at
-                    && recorded <= joined_at_ms
-                    && at < due
-                    && at < b.deadline,
-                "model deadline/causal clocks"
+                            .context("source clock")?,
+                "ACK intent original deadline/causality"
             );
+            // Exact outbox materialization may be retried. It is not a second
+            // ACK/model effect and never contributes another qualified slot.
+            for event in cursor {
+                let outcome = fact
+                    .outcome
+                    .as_ref()
+                    .context("event before durable ACK outcome")?;
+                let at = outcome.completed.at_ms;
+                let recorded = event["data"]["recorded_at_ms"]
+                    .as_i64()
+                    .context("cursor record clock")?;
+                ensure!(
+                    event["data"]["receipt"] == *ack
+                        && event["data"]["ack"] == row["ack"]
+                        && event["data"]["at_ms"] == at
+                        && recorded >= at
+                        && recorded <= joined_at_ms
+                        && event["sequence"].as_u64() > advances[n]["sequence"].as_u64(),
+                    "ACK outbox causal materialization"
+                );
+            }
+            // Missing materialization/pending outcome is truthful retained
+            // evidence, never an invented LIVE ACK or whole-group corruption.
+            if fact.qualified() {
+                qualified_acks += 1;
+            }
         }
     }
-    Ok(advances.len() as u64)
+    Ok((advances.len() as u64, qualified_acks))
 }

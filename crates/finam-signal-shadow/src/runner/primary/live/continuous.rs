@@ -658,6 +658,13 @@ where
             episode
                 .transport_ready(&attempt, subscription, self.data.as_ref())
                 .map_err(Cause::Recovery)?;
+            if self.independent_md {
+                self.apply(
+                    Operation::ReusedTransport(episode.audit().snapshot()),
+                    Some(episode.deadline()),
+                )
+                .await?;
+            }
             // Retire outstanding HTTP tickets, not the healthy physical WS.
             if !self
                 .drain_jobs(

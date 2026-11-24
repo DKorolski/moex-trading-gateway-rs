@@ -139,6 +139,22 @@ fn model_deadline_is_local_and_late_history_never_revives_live_session() {
     assert_eq!(usd.cursors(), (9, 9));
 }
 #[test]
+fn durable_ack_reconciliation_is_idempotent_and_never_revives_terminal_model() {
+    let mut ri = eight(Riz6);
+    ri.canonical_progress(1, 9, at(90 * 60_000 + 1_000))
+        .unwrap();
+    ri.reconcile_ack(9, at(90 * 60_000 + 2_001), false).unwrap();
+    assert_eq!(ri.cursors(), (9, 9));
+    assert_eq!(ri.model(), ModelState::Incomplete);
+    ri.reconcile_ack(9, at(90 * 60_000 + 2_002), true).unwrap();
+    assert_eq!(ri.cursors(), (9, 9));
+    assert_eq!(
+        ri.model(),
+        ModelState::Incomplete,
+        "replayed projection cannot upgrade terminal ACK"
+    );
+}
+#[test]
 fn more_than_three_successful_reconnects_have_no_lifetime_limit() {
     let mut l = lane(Imoexf);
     for slot in 1..=12 {

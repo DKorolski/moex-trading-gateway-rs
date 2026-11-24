@@ -238,29 +238,9 @@ impl Producer {
                 input.validate(p).map_err(|_| Error::Admission)?;
                 let now = crate::timing::now_ms();
                 input.advance(p, now).map_err(|_| Error::Admission)?;
-                self.shared.event(
-                    "md_source_advanced",
-                    json!({"instrument":self.instrument,
-                    "sequence":candle.source_sequence,"slot":slot,"source_sha256":source_sha256,
-                    "at_ms":now,"generation":p.generation()}),
-                )?;
-                let mut c = self.shared.lock(&self.shared.control)?;
-                let time = self.shared.time()?;
-                let lane = c.life.lane_mut(self.instrument).ok_or(Error::Admission)?;
-                let r = if live {
-                    lane.canonical_progress(p.generation(), slot, time)
-                } else {
-                    lane.canonical_history_progress(p.generation(), slot, time)
-                };
-                r.map_err(|e| {
-                    if e == lifecycle::Error::Clock {
-                        Error::Clock
-                    } else {
-                        Error::Continuity
-                    }
-                })?;
                 Ok(now)
             };
+            // Only native in-memory advance is inside the physical fence.
             let committed_at_ms = if live {
                 self.gate
                     .as_ref()
@@ -270,6 +250,44 @@ impl Producer {
             } else {
                 advance()?
             };
+            self.shared.event(
+                    "md_source_advanced",
+                    json!({"instrument":self.instrument,
+                    "sequence":candle.source_sequence,"slot":slot,"source_sha256":source_sha256,
+                    "at_ms":committed_at_ms,"recorded_at_ms":crate::timing::now_ms(),"generation":p.generation()}),
+                )?;
+            let publish = |healthy: bool| -> Result<()> {
+                let mut c = self.shared.lock(&self.shared.control)?;
+                let time = self.shared.time()?;
+                let lane = c.life.lane_mut(self.instrument).ok_or(Error::Admission)?;
+                let r = lane.reconcile_source(
+                    p.generation(),
+                    slot,
+                    time,
+                    live && healthy && !self.shared.root.is_stopped() && !self.stop.is_stopped(),
+                );
+                r.map_err(|e| {
+                    if e == lifecycle::Error::Clock {
+                        Error::Clock
+                    } else {
+                        Error::Continuity
+                    }
+                })?;
+                Ok(())
+            };
+            if live {
+                match self
+                    .gate
+                    .as_ref()
+                    .ok_or(Error::Continuity)?
+                    .with_healthy(generation, || publish(true))
+                {
+                    Some(result) => result?,
+                    None => publish(false)?,
+                }
+            } else {
+                publish(false)?;
+            }
             Ok(Publication {
                 label_ms,
                 source_sha256,

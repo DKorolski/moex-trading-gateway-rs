@@ -9,6 +9,7 @@ use tokio_tungstenite::{
     WebSocketStream,
 };
 mod joint;
+mod r1;
 type Clients = Arc<Mutex<BTreeMap<ShadowInstrument, std::collections::VecDeque<Socket>>>>;
 type Peer = WebSocketStream<tokio::io::DuplexStream>;
 type Feedback = watch::Receiver<Option<crate::primary::LiveDataStamp>>;
@@ -295,7 +296,7 @@ fn supervised_case(block_model: bool, imo: bool, full: bool) {
                         && !finished.artifact_writer_joined
                 );
                 assert!(
-                    !output.join("completion.json").exists(),
+                    !output.join("completion.candidate.json").exists(),
                     "never inspect/seal mutable stores"
                 );
                 release.send(()).unwrap();
@@ -321,7 +322,7 @@ fn supervised_case(block_model: bool, imo: bool, full: bool) {
             for lane in inspected["lanes"].as_array().unwrap() {
                 assert_eq!(lane["consumer_slots"], if full { 101 } else { 1 });
                 assert_eq!(lane["source_slots"], if full { 101 } else { 1 });
-                let proof:Value=serde_json::from_slice(&std::fs::read(output.join("completion.json")).unwrap()).unwrap();
+                let proof:Value=serde_json::from_slice(&std::fs::read(output.join("completion.candidate.json")).unwrap()).unwrap();
                 assert_eq!(lane["md_eod_complete"], full,"lane={lane}; proof={}",
                     json!({"root_stopped":proof["root_stopped"],"stop":proof["stop"],"sources":proof["sources"]}));
                 if full {
@@ -341,7 +342,7 @@ fn supervised_case(block_model: bool, imo: bool, full: bool) {
     });
 }
 fn assert_rehashed_refusals(output: &Path, pin: &super::super::supervisor::Pin) {
-    let original = std::fs::read(output.join("completion.json")).unwrap();
+    let original = std::fs::read(output.join("completion.candidate.json")).unwrap();
     let done: Value = serde_json::from_slice(&original).unwrap();
     for mut value in [
         {
@@ -373,17 +374,17 @@ fn assert_rehashed_refusals(output: &Path, pin: &super::super::supervisor::Pin) 
     ] {
         // Deliberately recompute outer pins; semantics must still refuse.
         value["files"] = reader::file_pins(output).unwrap();
-        std::fs::remove_file(output.join("completion.json")).unwrap();
+        std::fs::remove_file(output.join("completion.candidate.json")).unwrap();
         let forged = reader::write_completion(output, &value).unwrap();
         assert!(reader::inspect(output, &forged).is_err());
     }
-    std::fs::write(output.join("completion.json"), original).unwrap();
+    std::fs::write(output.join("completion.candidate.json"), original).unwrap();
     reader::inspect(output, pin).unwrap();
     assert_source_refusals(output, pin);
 }
 fn assert_source_refusals(output: &Path, pin: &super::super::supervisor::Pin) {
     let original = std::fs::read(output.join("separated-control.jsonl")).unwrap();
-    let completion = std::fs::read(output.join("completion.json")).unwrap();
+    let completion = std::fs::read(output.join("completion.candidate.json")).unwrap();
     let rows = std::str::from_utf8(&original)
         .unwrap()
         .lines()
@@ -475,7 +476,7 @@ fn assert_source_refusals(output: &Path, pin: &super::super::supervisor::Pin) {
         std::fs::write(output.join("separated-control.jsonl"), text).unwrap();
         let mut done: Value = serde_json::from_slice(&completion).unwrap();
         done["files"] = reader::file_pins(output).unwrap();
-        std::fs::remove_file(output.join("completion.json")).unwrap();
+        std::fs::remove_file(output.join("completion.candidate.json")).unwrap();
         let forged = reader::write_completion(output, &done).unwrap();
         assert!(
             reader::inspect(output, &forged).is_err(),
@@ -483,7 +484,7 @@ fn assert_source_refusals(output: &Path, pin: &super::super::supervisor::Pin) {
         );
     }
     std::fs::write(output.join("separated-control.jsonl"), original).unwrap();
-    std::fs::write(output.join("completion.json"), completion).unwrap();
+    std::fs::write(output.join("completion.candidate.json"), completion).unwrap();
     reader::inspect(output, pin).unwrap();
 }
 #[test]

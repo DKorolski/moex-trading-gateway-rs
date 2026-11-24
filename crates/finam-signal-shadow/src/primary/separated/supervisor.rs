@@ -106,11 +106,41 @@ impl StopWitness {
         Ok(())
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Parent-issued after the artifact task actually joined within budget.
+/// Candidate JSON cannot mint this witness.
+/// ```compile_fail
+/// use finam_signal_shadow::primary::separated::supervisor::Pin;
+/// let forged: Pin = serde_json::from_str("{}").unwrap();
+/// ```
+#[derive(Debug, Clone, Serialize)]
 pub struct Pin {
+    pub(crate) sha256: String,
+    pub(crate) bytes: u64,
+    /// Out-of-band parent witness includes ACTUAL artifact-task join.
+    pub(crate) stop: StopWitness,
+}
+impl Pin {
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+    pub fn stop(&self) -> &StopWitness {
+        &self.stop
+    }
+}
+#[derive(Debug, Clone)]
+pub(super) struct Candidate {
     pub sha256: String,
     pub bytes: u64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ArtifactPhase {
+    BeforeStage,
+    BeforeCandidate,
+    BeforeFsync,
+    AfterFsync,
 }
 #[derive(Debug)]
 pub struct Finished {
@@ -121,8 +151,27 @@ pub struct Finished {
     pub artifact_writer_joined: bool,
     pub failure: Option<Error>,
     pending_worker: Option<worker::Worker>,
+    pending_artifact: Option<tokio::task::JoinHandle<Result<Candidate>>>,
 }
 impl Finished {
+    /// Cleanup only: no late publication or Pin can be created by this path.
+    pub async fn join_remaining_artifact(&mut self, budget_ms: u64) -> bool {
+        let Some(task) = self.pending_artifact.as_mut() else {
+            return self.artifact_writer_joined;
+        };
+        if !(1..=15000).contains(&budget_ms) {
+            return false;
+        }
+        if tokio::time::timeout(Duration::from_millis(budget_ms), task)
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        self.pending_artifact = None;
+        self.artifact_writer_joined = true;
+        true
+    }
     /// A late join can release resources but NEVER reseals or upgrades a
     /// failed bounded run. The returned completion remains absent.
     pub async fn join_remaining_model(&mut self, budget_ms: u64) -> bool {
@@ -317,6 +366,7 @@ impl Separated {
                 artifact_writer_joined: false,
                 failure: Some(Error::SharedStorage),
                 pending_worker: if model_joined { None } else { Some(worker) },
+                pending_artifact: None,
             });
         }
         witness.validate()?;
@@ -327,27 +377,68 @@ impl Separated {
             .stop();
         #[cfg(test)]
         let clock = crate::timing::shared_fixture_sample();
-        let seal = tokio::task::spawn_blocking(move || {
+        let mut seal = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             if let Some(clock) = clock {
                 return crate::timing::with_shared_fixture_sample(clock, || {
-                    self.seal(witness, facts, records)
+                    self.stage(witness, facts, records)
                 });
             }
-            self.seal(witness, facts, records)
+            self.stage(witness, facts, records)
         });
-        let pin = match tokio::time::timeout_at(stop_until, seal).await {
-            Ok(Ok(Ok(pin))) => pin,
-            _ => {
+        let candidate = match tokio::time::timeout_at(stop_until, &mut seal).await {
+            Ok(Ok(Ok(candidate))) => candidate,
+            Err(_) => {
                 return Ok(Finished {
                     completion: None,
                     source_tasks_joined: true,
                     model_worker_joined: true,
                     artifact_writer_joined: false,
-                    failure: Some(Error::SharedStorage),
+                    failure: Some(Error::ArtifactDeadline),
                     pending_worker: None,
+                    pending_artifact: Some(seal),
                 })
             }
+            _ => {
+                return Ok(Finished {
+                    completion: None,
+                    source_tasks_joined: true,
+                    model_worker_joined: true,
+                    artifact_writer_joined: true,
+                    failure: Some(Error::SharedStorage),
+                    pending_worker: None,
+                    pending_artifact: None,
+                })
+            }
+        };
+        let joined = crate::timing::sample_clock();
+        let stop = StopWitness {
+            reason,
+            requested_at_ms: start.0,
+            joined_at_ms: joined.0,
+            elapsed_ms: joined
+                .1
+                .checked_duration_since(start.1)
+                .and_then(|d| u64::try_from(d.as_millis()).ok())
+                .unwrap_or(u64::MAX),
+            budget_ms: budget,
+        };
+        if AsyncInstant::now() > stop_until || stop.validate().is_err() {
+            return Ok(Finished {
+                completion: None,
+                source_tasks_joined: true,
+                model_worker_joined: true,
+                artifact_writer_joined: true,
+                failure: Some(Error::ArtifactDeadline),
+                pending_worker: None,
+                pending_artifact: None,
+            });
+        }
+        // No more IO: only the parent can publish this out-of-band authority.
+        let pin = Pin {
+            sha256: candidate.sha256,
+            bytes: candidate.bytes,
+            stop,
         };
         cancel.complete = true;
         Ok(Finished {
@@ -357,6 +448,7 @@ impl Separated {
             artifact_writer_joined: true,
             failure: None,
             pending_worker: None,
+            pending_artifact: None,
         })
     }
     fn record_source(
@@ -387,12 +479,13 @@ impl Separated {
         records.insert(i, (report, crate::timing::now_ms()));
         Ok(())
     }
-    fn seal(
+    fn stage(
         &self,
         witness: StopWitness,
         facts: BTreeMap<ShadowInstrument, SourceFacts>,
         records: BTreeMap<ShadowInstrument, (Value, i64)>,
-    ) -> Result<Pin> {
+    ) -> Result<Candidate> {
+        self.shared.artifact_checkpoint(ArtifactPhase::BeforeStage);
         for (i, (report, at)) in records {
             self.shared.event(
                 "source_result",
@@ -401,11 +494,11 @@ impl Separated {
             )?;
         }
         self.shared.event(
-            "supervisor_joined",
+            "source_model_joined",
             json!({"stop":witness,"sources":facts.values().collect::<Vec<_>>(),
             "model_worker_joined":true,"source_tasks_joined":true}),
         )?;
-        let summary = json!({"schema":reader::SCHEMA,"implementation_sha256":implementation_sha256().map_err(|_|Error::SharedStorage)?,
+        let summary = json!({"schema":reader::SCHEMA,"artifact_publication":"UNPUBLISHED_CANDIDATE","implementation_sha256":implementation_sha256().map_err(|_|Error::SharedStorage)?,
             "manifest_sha256":self.shared.manifest.sha256().map_err(|_|Error::SharedStorage)?,
             "stop":witness,"sources":facts.values().collect::<Vec<_>>(),"root_stopped":self.shared.root.is_stopped(),
             "bindings":self.shared.bindings.iter().map(|(i,b)|json!({"instrument":i,"config":b.config,"policy":b.policy,
@@ -414,7 +507,12 @@ impl Separated {
             "model_worker_joined":true,"source_tasks_joined":true,
             "full_session_qualified":false,"operational_activation":false,"real_orders":false,
             "files":reader::file_pins(&self.output).map_err(|_|Error::SharedStorage)?});
-        reader::write_completion(&self.output, &summary).map_err(|_| Error::SharedStorage)
+        self.shared
+            .artifact_checkpoint(ArtifactPhase::BeforeCandidate);
+        reader::write_candidate(&self.output, &summary, |phase| {
+            self.shared.artifact_checkpoint(phase)
+        })
+        .map_err(|_| Error::SharedStorage)
     }
 }
 pub(super) fn force_source_stop(reason: StopReason, deadline: i64, eod: i64) -> bool {

@@ -8,6 +8,7 @@ use crate::{
     timing::{advance_fixture_clock, now_ms, with_fixture_clock},
 };
 use broker_finam::ShadowInstrument::{Imoexf, Riz6, Usdrubf};
+mod r1_fence;
 mod reconnect;
 mod supervisor;
 

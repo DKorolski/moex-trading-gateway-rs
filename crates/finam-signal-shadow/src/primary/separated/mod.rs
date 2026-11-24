@@ -48,6 +48,7 @@ pub fn implementation_sha256() -> anyhow::Result<String> {
         include_bytes!("reader.rs"),
         include_bytes!("reader/source.rs"),
         include_bytes!("reader/facts.rs"),
+        include_bytes!("reader/lineage.rs"),
         include_bytes!("../lifecycle.rs"),
         include_bytes!("../entry.rs"),
         include_bytes!("../additional_models/separated.rs"),
@@ -67,6 +68,7 @@ pub fn implementation_sha256() -> anyhow::Result<String> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Error {
+    ArtifactDeadline,
     Admission,
     Continuity,
     Paused,
@@ -145,7 +147,20 @@ impl Log {
         Ok(())
     }
 }
+#[cfg(test)]
+type LogProbe = Arc<dyn Fn(&str) + Send + Sync>;
+#[cfg(test)]
+type ArtifactProbe = Arc<dyn Fn(supervisor::ArtifactPhase) + Send + Sync>;
+#[cfg(test)]
+type AckProbe =
+    Arc<dyn Fn(ShadowInstrument, finam_shadow_models::local::inbox::AckPhase) + Send + Sync>;
 struct Shared {
+    #[cfg(test)]
+    log_probe: Mutex<Option<LogProbe>>,
+    #[cfg(test)]
+    artifact_probe: Mutex<Option<ArtifactProbe>>,
+    #[cfg(test)]
+    ack_probe: Mutex<Option<AckProbe>>,
     #[cfg(test)]
     before_model_lock: std::sync::atomic::AtomicBool,
     consumer_claimed: std::sync::atomic::AtomicBool,
@@ -161,6 +176,17 @@ struct Shared {
     origin: Instant,
 }
 impl Shared {
+    fn artifact_checkpoint(&self, phase: supervisor::ArtifactPhase) {
+        #[cfg(test)]
+        {
+            let probe = self.artifact_probe.lock().unwrap().clone();
+            if let Some(probe) = probe {
+                probe(phase);
+            }
+        }
+        #[cfg(not(test))]
+        let _ = phase;
+    }
     fn lock<'a, T>(&self, m: &'a Mutex<T>) -> Result<MutexGuard<'a, T>> {
         m.lock().map_err(|_| {
             self.root.stop();
@@ -179,6 +205,13 @@ impl Shared {
         Ok(Time { utc_ms, mono_ms })
     }
     fn event(&self, kind: &str, data: Value) -> Result<()> {
+        #[cfg(test)]
+        {
+            let probe = self.log_probe.lock().unwrap().clone();
+            if let Some(probe) = probe {
+                probe(kind);
+            }
+        }
         let r = self
             .lock(&self.log)?
             .append(kind, data)
@@ -363,6 +396,12 @@ impl Separated {
             stops,
         };
         let shared = Arc::new(Shared {
+            #[cfg(test)]
+            log_probe: Mutex::new(None),
+            #[cfg(test)]
+            artifact_probe: Mutex::new(None),
+            #[cfg(test)]
+            ack_probe: Mutex::new(None),
             #[cfg(test)]
             before_model_lock: std::sync::atomic::AtomicBool::new(false),
             consumer_claimed: std::sync::atomic::AtomicBool::new(false),

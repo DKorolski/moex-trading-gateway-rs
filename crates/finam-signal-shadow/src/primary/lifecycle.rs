@@ -371,6 +371,75 @@ impl Lane {
         self.check_model_deadline(now);
         Ok(())
     }
+    /// Reflect an already durable native source fact AFTER its log IO.
+    /// A fault/STOP during that IO cannot erase the fact or create readiness.
+    pub(crate) fn reconcile_source(
+        &mut self,
+        generation: u64,
+        slot: u64,
+        now: Time,
+        healthy: bool,
+    ) -> Result<(), Error> {
+        self.check_clock(now)?;
+        if generation != self.generation
+            || slot != self.producer_cursor + 1
+            || slot > self.model_deadlines.len() as u64
+        {
+            return Err(Error::Binding);
+        }
+        self.producer_cursor = slot;
+        if now.utc_ms >= self.eod_ms {
+            self.stop();
+        } else if matches!(
+            self.source,
+            SourceState::Ready | SourceState::SubscribedDataUnproven
+        ) {
+            if healthy {
+                self.source = SourceState::Ready;
+                self.recovery_spent_ms = 0;
+                self.retry_ordinal = 0;
+                if self.model == ModelState::PausedRecovery {
+                    self.model = ModelState::Ready;
+                }
+            } else {
+                self.source = SourceState::SubscribedDataUnproven;
+                if self.model == ModelState::Ready {
+                    self.model = ModelState::PausedRecovery;
+                }
+            }
+        }
+        self.check_model_deadline(now);
+        Ok(())
+    }
+    /// The durable ACK is authoritative. Qualified ACKs linearize here under
+    /// a short native epoch fence; terminal ACKs advance only the durable cursor.
+    /// This is NOT a second admission check that can undo a persisted ACK.
+    pub(crate) fn reconcile_ack(
+        &mut self,
+        slot: u64,
+        now: Time,
+        qualified: bool,
+    ) -> Result<(), Error> {
+        if slot > 0 && slot == self.consumer_cursor {
+            self.check_clock(now)?;
+            self.check_model_deadline(now);
+            return Ok(());
+        }
+        if slot != self.consumer_cursor + 1 || slot > self.producer_cursor {
+            return Err(Error::Binding);
+        }
+        self.consumer_cursor = slot;
+        self.next = slot as usize;
+        if let Err(e) = self.check_clock(now) {
+            self.model = ModelState::Incomplete;
+            return Err(e);
+        }
+        if !qualified {
+            self.model = ModelState::Incomplete;
+        }
+        self.check_model_deadline(now);
+        Ok(())
+    }
     pub fn stop(&mut self) {
         self.source = SourceState::Stopped;
         self.recovering_since = None;
