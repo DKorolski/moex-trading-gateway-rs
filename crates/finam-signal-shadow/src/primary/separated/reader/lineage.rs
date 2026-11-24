@@ -11,6 +11,7 @@ pub(super) struct Lineage {
     retryable: bool,
     subscribed: bool,
     ready: bool,
+    reuse_allocated: bool,
 }
 impl Lineage {
     pub fn final_generation(&self, a: &Value) -> bool {
@@ -61,6 +62,7 @@ impl Lineage {
                 self.subscribed = false;
                 self.ready = false;
                 self.retryable = false;
+                self.reuse_allocated = false;
             }
             "primary_recovery_attempt_prepared" => {
                 ensure!(
@@ -78,6 +80,7 @@ impl Lineage {
                 );
                 self.attempt = next;
                 self.assigned = g;
+                self.reuse_allocated = false;
                 self.failed = false;
                 self.subscribed = false;
             }
@@ -117,7 +120,7 @@ impl Lineage {
                 self.failed = true;
                 self.retryable = a["terminal"].is_null() && retryable(&a["last_error"]);
             }
-            "md_recovery_transport_reused" => {
+            "md_recovery_transport_reuse_allocated" => {
                 let a = &e["audit"];
                 ensure!(
                     self.episode > 0
@@ -127,11 +130,33 @@ impl Lineage {
                         && a["attempt"] == 1
                         && a["generation"] == self.bound
                         && a["original"]["kind"] == json!({"Source":"Continuity"})
-                        && a["transport_unresolved"] == false,
-                    "exact reused bound attempt"
+                        && a["stage"] == "Resync"
+                        && a["transport_unresolved"] == true
+                        && a["canonical_unresolved"] == true
+                        && a["terminal"].is_null(),
+                    "exact bound reuse allocation"
                 );
                 self.attempt = 1;
                 self.assigned = self.bound;
+                self.reuse_allocated = true;
+            }
+            "md_recovery_transport_reused" => {
+                let a = &e["audit"];
+                ensure!(
+                    self.reuse_allocated
+                        && self.attempt == 1
+                        && self.assigned == self.bound
+                        && !self.subscribed
+                        && !self.failed
+                        && a["episode"] == self.episode
+                        && a["attempt"] == self.attempt
+                        && a["generation"] == self.bound
+                        && a["original"]["kind"] == json!({"Source":"Continuity"})
+                        && a["stage"] == "TransportReady"
+                        && a["transport_unresolved"] == false
+                        && a["terminal"].is_null(),
+                    "exact reused bound attempt"
+                );
                 self.subscribed = true;
             }
             "primary_recovery_episode_ready" => {
@@ -240,13 +265,52 @@ mod tests {
         l.event(&json!({"event":"primary_recovery_episode_started","audit":{
             "episode":1,"attempt":0,"generation":1,"original":{"generation":1}}}))
             .unwrap();
-        l.event(&json!({"event":"md_recovery_transport_reused","audit":{"episode":1,"attempt":1,
-            "generation":1,"original":{"kind":{"Source":"Continuity"}},"transport_unresolved":false}})).unwrap();
+        l.event(&json!({"event":"md_recovery_transport_reuse_allocated","audit":{"episode":1,"attempt":1,
+            "generation":1,"original":{"kind":{"Source":"Continuity"}},"stage":"Resync",
+            "transport_unresolved":true,"canonical_unresolved":true,"terminal":null}})).unwrap();
+        l.event(
+            &json!({"event":"md_recovery_transport_reused","audit":{"episode":1,"attempt":1,
+            "generation":1,"original":{"kind":{"Source":"Continuity"}},"stage":"TransportReady",
+            "transport_unresolved":false,"terminal":null}}),
+        )
+        .unwrap();
         l.event(&json!({"event":"primary_recovery_episode_ready","audit":{"episode":1,"attempt":1,"generation":1,
             "stage":"Ready","transport_unresolved":false,"canonical_unresolved":false,"terminal":null}})).unwrap();
         assert_eq!(l.bound(), 1);
         assert!(l
             .event(&json!({"event":"primary_subscription_sent","generation":1}))
+            .is_err());
+    }
+    #[test]
+    fn allocated_reuse_can_stop_without_materializing_transport_or_ready_but_never_jump() {
+        let mut l = Lineage::default();
+        l.event(&json!({"event":"primary_subscription_sent","generation":1}))
+            .unwrap();
+        l.event(&json!({"event":"primary_recovery_episode_started","audit":{
+            "episode":1,"attempt":0,"generation":1,"original":{"generation":1}}}))
+            .unwrap();
+        let stop = json!({"episode":1,"attempt":1,"generation":1,"stage":"Failed",
+            "terminal":"Stopped","transport_unresolved":true,"canonical_unresolved":true});
+        assert!(
+            !l.final_generation(&stop),
+            "unproven same-generation attempt refused"
+        );
+        l.event(&json!({"event":"md_recovery_transport_reuse_allocated","audit":{"episode":1,"attempt":1,
+            "generation":1,"original":{"kind":{"Source":"Continuity"}},"stage":"Resync",
+            "transport_unresolved":true,"canonical_unresolved":true,"terminal":null}})).unwrap();
+        assert!(l.final_generation(&stop));
+        let mut forged = stop.clone();
+        forged["generation"] = json!(7);
+        assert!(!l.final_generation(&forged));
+        let mut forged = stop;
+        forged["attempt"] = json!(7);
+        assert!(!l.final_generation(&forged));
+        assert!(l
+            .event(
+                &json!({"event":"primary_recovery_episode_ready","audit":{"episode":1,
+            "attempt":1,"generation":1,"stage":"Ready","transport_unresolved":false,
+            "canonical_unresolved":false,"terminal":null}})
+            )
             .is_err());
     }
 }

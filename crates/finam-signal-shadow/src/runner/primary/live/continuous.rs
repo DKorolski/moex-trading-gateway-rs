@@ -649,7 +649,16 @@ where
         let mut episode = update.episode.take().ok_or(Cause::Binding)?;
         self.recovery.push(episode.audit());
         if reuse {
-            let attempt = episode.reuse_bound_attempt().map_err(Cause::Recovery)?;
+            let attempt = if self.independent_md {
+                let deadline = episode.deadline();
+                let mut allocation = self
+                    .apply(Operation::AllocateReuse(Box::new(episode)), Some(deadline))
+                    .await?;
+                episode = allocation.episode.take().ok_or(Cause::Binding)?;
+                allocation.attempt.take().ok_or(Cause::Binding)?
+            } else {
+                episode.reuse_bound_attempt().map_err(Cause::Recovery)?
+            };
             let subscription = self
                 .bound_subscription
                 .as_ref()

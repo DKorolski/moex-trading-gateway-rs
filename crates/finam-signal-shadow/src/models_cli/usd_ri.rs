@@ -27,8 +27,12 @@ pub(super) async fn run(args: &[OsString]) -> Result<u8, &'static str> {
             println!("{report}");
             Ok(if success { 0 } else { 2 })
         }
-        "validate-usd-ri-managed" | "observe-usd-ri-managed" => {
-            let validate = command == "validate-usd-ri-managed";
+        "validate-usd-ri-managed"
+        | "observe-usd-ri-managed"
+        | "validate-separated-usd-ri"
+        | "observe-separated-usd-ri" => {
+            let separated = command.ends_with("separated-usd-ri");
+            let validate = command.starts_with("validate-");
             if args.len() != if validate { 3 } else { 5 } {
                 return Err("usage: {validate|observe}-usd-ri-managed FROZEN_INPUT EXPECTED_SHA256 [READ_ONLY_SECRET_FILE NEW_OUTPUT_DIRECTORY]");
             }
@@ -37,7 +41,14 @@ pub(super) async fn run(args: &[OsString]) -> Result<u8, &'static str> {
                 .map_err(|_| "usd_ri_input_admission_refused")?;
             let receipt = admitted.receipt().map_err(|_| "usd_ri_admission_receipt")?;
             if validate {
-                println!("{receipt}");
+                println!(
+                    "{}",
+                    if separated {
+                        super::separated::admission(receipt)
+                    } else {
+                        receipt
+                    }
+                );
                 return Ok(0);
             }
             if receipt["entry_window_open_now"] != true {
@@ -57,6 +68,27 @@ pub(super) async fn run(args: &[OsString]) -> Result<u8, &'static str> {
                 admitted.account_id().to_owned(),
             )?;
             let stop = StopHandle::default();
+            if separated {
+                let account = admitted.account_id().to_owned();
+                let clients = [
+                    broker_finam::ShadowInstrument::Usdrubf,
+                    broker_finam::ShadowInstrument::Riz6,
+                ]
+                .into_iter()
+                .map(|i| {
+                    broker_finam::Stage8bP1fO2GetOnlyClientV1::for_shadow_instrument(
+                        account.clone(),
+                        i,
+                    )
+                    .map(|c| (i, std::sync::Arc::new(c)))
+                })
+                .collect::<Result<std::collections::BTreeMap<_, _>, _>>()
+                .map_err(|_| "separated_clients")?;
+                let group = admitted
+                    .into_separated(Path::new(&args[4]), stop.clone())
+                    .map_err(|_| "separated_usd_ri_open")?;
+                return super::separated::run(group, auth, clients, stop).await;
+            }
             #[cfg(unix)]
             let mut interrupt =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())

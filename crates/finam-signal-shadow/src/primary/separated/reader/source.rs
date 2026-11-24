@@ -399,7 +399,7 @@ pub(super) fn validate(
         }
     }
     ensure!(
-        publications == canonical.len() && generation > 0,
+        publications == canonical.len(),
         "source publication inventory"
     );
     let report = rows
@@ -412,6 +412,19 @@ pub(super) fn validate(
     let r = &report["data"]["report"]["Ok"];
     let c = source.completion.as_ref().context("source completion")?;
     let shutdown = unique(&events, "primary_async_shutdown")?;
+    if generation == 0 {
+        ensure!(
+            publications == 0
+                && source.canonical == 0
+                && source.io_joined
+                && source.exit == supervisor::Exit::Stop
+                && r["cause"] == "RequestedStop"
+                && shutdown["cause"] == "RequestedStop"
+                && shutdown["recovery"] == json!([]),
+            "terminal initial unbound source"
+        );
+        // Continue all ordinary completion/shutdown checks; never credit EOD.
+    }
     let starts = events
         .iter()
         .filter(|e| e["event"] == "primary_recovery_episode_started")

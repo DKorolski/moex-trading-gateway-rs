@@ -1,12 +1,18 @@
 //! Explicit model commands. Disabled builds fail closed, never baseline fallback.
 use std::ffi::OsString;
 #[cfg(feature = "models-bridge")]
+mod separated;
+#[cfg(feature = "models-bridge")]
 mod usd_ri;
 pub(super) fn handles(args: &[OsString]) -> bool {
     args.first().and_then(|s| s.to_str()).is_some_and(|s| {
         matches!(
             s,
             "validate-ws-primary-models"
+                | "validate-separated-imoexf"
+                | "observe-separated-imoexf"
+                | "validate-separated-usd-ri"
+                | "observe-separated-usd-ri"
                 | "observe-ws-primary-models"
                 | "verify-ws-primary-models"
                 | "verify-usd-ri-source-component"
@@ -41,6 +47,8 @@ pub(super) async fn run(args: &[OsString]) -> Result<u8, &'static str> {
     if matches!(
         command,
         "prepare-usd-ri-managed"
+            | "validate-separated-usd-ri"
+            | "observe-separated-usd-ri"
             | "validate-usd-ri-managed"
             | "observe-usd-ri-managed"
             | "verify-usd-ri-executable"
@@ -90,7 +98,14 @@ pub(super) async fn run(args: &[OsString]) -> Result<u8, &'static str> {
         );
         return Ok(if result.status == "PARTIAL" { 2 } else { 0 });
     }
-    let validate = command == "validate-ws-primary-models";
+    let separated = matches!(
+        command,
+        "validate-separated-imoexf" | "observe-separated-imoexf"
+    );
+    let validate = matches!(
+        command,
+        "validate-ws-primary-models" | "validate-separated-imoexf"
+    );
     if args.len() != if validate { 12 } else { 14 } {
         return Err("usage: {validate|observe}-ws-primary-models CONFIG REFERENCE MAPPING SEED_CALENDAR SEED MODEL_DAY RAW_CALENDAR ENTRY_PLAN MODELS_PLAN MODELS_HISTORY MODELS_CONTEXT_CALENDAR [READ_ONLY_SECRET_FILE NEW_OUTPUT_DIRECTORY]");
     }
@@ -128,7 +143,14 @@ pub(super) async fn run(args: &[OsString]) -> Result<u8, &'static str> {
     .map_err(|_| "models_input_admission")?;
     let receipt = prepared.receipt().map_err(|_| "models_admission_receipt")?;
     if validate {
-        println!("{receipt}");
+        println!(
+            "{}",
+            if separated {
+                self::separated::admission(receipt)
+            } else {
+                receipt
+            }
+        );
         return Ok(0);
     }
     if receipt["entry"]["entry_window_open_now"] != true {
@@ -152,6 +174,18 @@ pub(super) async fn run(args: &[OsString]) -> Result<u8, &'static str> {
         broker_finam::Stage8bP1fO2GetOnlyClientV1::new(account).map_err(|_| "models_client")?,
     );
     let stop = StopHandle::default();
+    if separated {
+        let group = prepared
+            .into_separated(Path::new(&args[13]), stop.clone())
+            .map_err(|_| "separated_imoexf_open")?;
+        return self::separated::run(
+            group,
+            auth,
+            [(broker_finam::ShadowInstrument::Imoexf, client)].into(),
+            stop,
+        )
+        .await;
+    }
     #[cfg(unix)]
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
         .map_err(|_| "models_signal")?;

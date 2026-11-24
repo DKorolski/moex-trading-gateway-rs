@@ -63,11 +63,19 @@ impl Producer {
         })
     }
     pub(crate) fn event(&self, event: Value) -> std::result::Result<(), SessionError> {
-        self.fail(self.shared.event(
+        let result = self.fail(self.shared.event(
             "transport",
             json!({"instrument":self.instrument,"event":event,
             "at_ms":crate::timing::now_ms()}),
-        ))
+        ));
+        #[cfg(test)]
+        if result.is_ok() {
+            let probe = self.shared.transport_probe.lock().unwrap().clone();
+            if let Some(probe) = probe {
+                probe(self.instrument, &event);
+            }
+        }
+        result
     }
     pub(crate) fn reference(
         &self,

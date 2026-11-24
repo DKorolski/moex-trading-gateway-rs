@@ -25,6 +25,7 @@ use std::{
     time::Instant,
 };
 mod consumer;
+pub mod entry;
 mod producer;
 pub mod reader;
 mod recovery;
@@ -42,6 +43,8 @@ pub fn implementation_sha256() -> anyhow::Result<String> {
         include_bytes!("mod.rs"),
         include_bytes!("producer.rs"),
         include_bytes!("consumer.rs"),
+        include_bytes!("entry.rs"),
+        include_bytes!("../../models_cli/separated.rs"),
         include_bytes!("recovery.rs"),
         include_bytes!("worker.rs"),
         include_bytes!("supervisor.rs"),
@@ -150,11 +153,15 @@ impl Log {
 #[cfg(test)]
 type LogProbe = Arc<dyn Fn(&str) + Send + Sync>;
 #[cfg(test)]
+type TransportProbe = Arc<dyn Fn(ShadowInstrument, &Value) + Send + Sync>;
+#[cfg(test)]
 type ArtifactProbe = Arc<dyn Fn(supervisor::ArtifactPhase) + Send + Sync>;
 #[cfg(test)]
 type AckProbe =
     Arc<dyn Fn(ShadowInstrument, finam_shadow_models::local::inbox::AckPhase) + Send + Sync>;
 struct Shared {
+    #[cfg(test)]
+    transport_probe: Mutex<Option<TransportProbe>>,
     #[cfg(test)]
     log_probe: Mutex<Option<LogProbe>>,
     #[cfg(test)]
@@ -398,6 +405,8 @@ impl Separated {
         let shared = Arc::new(Shared {
             #[cfg(test)]
             log_probe: Mutex::new(None),
+            #[cfg(test)]
+            transport_probe: Mutex::new(None),
             #[cfg(test)]
             artifact_probe: Mutex::new(None),
             #[cfg(test)]

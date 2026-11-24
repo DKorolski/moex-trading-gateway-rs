@@ -21,6 +21,7 @@ use tokio::{
 };
 
 pub(super) enum Operation {
+    AllocateReuse(Box<super::reconnect::Episode>),
     ReusedTransport(super::reconnect::Snapshot),
     CloseDiagnostic(crate::socket::primary::CloseDiagnostic),
     BeginRecovery(crate::socket::primary::Failure),
@@ -89,6 +90,24 @@ struct Core {
 }
 impl Core {
     fn step(&mut self, op: Operation) -> Result<Update, Cause> {
+        if let Operation::AllocateReuse(mut episode) = op {
+            if !self.owner.processor.independent_md() {
+                return Err(Cause::Binding);
+            }
+            let attempt = episode.reuse_bound_attempt().map_err(Cause::Recovery)?;
+            // Allocation and its evidence share one synchronous writer step.
+            // STOP may invalidate transport_ready, never hide this allocation.
+            self.owner
+                .event(
+                    serde_json::json!({"event":"md_recovery_transport_reuse_allocated",
+                    "audit":episode.audit().snapshot()}),
+                )
+                .map_err(Cause::Coordinator)?;
+            let mut update = self.update();
+            update.episode = Some(*episode);
+            update.attempt = Some(attempt);
+            return Ok(update);
+        }
         if let Operation::ReusedTransport(audit) = op {
             if !self.owner.processor.independent_md() {
                 return Err(Cause::Binding);
@@ -580,7 +599,8 @@ impl Core {
             Operation::Finalize(_)
             | Operation::DrainAudit(_, _)
             | Operation::CloseDiagnostic(_)
-            | Operation::ReusedTransport(_) => unreachable!(),
+            | Operation::ReusedTransport(_)
+            | Operation::AllocateReuse(_) => unreachable!(),
             Operation::BeginRecovery(_)
             | Operation::BeginDataRecovery(_)
             | Operation::RecoveryFailure { .. }

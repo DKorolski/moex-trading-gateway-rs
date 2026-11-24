@@ -12,6 +12,15 @@ enum Case {
     Ack(AckPhase, Change),
     Artifact(ArtifactPhase, bool),
     BoundedArtifact,
+    ParentExport(bool),
+}
+#[test]
+fn parent_record_export_timeout_never_issues_a_verified_receipt() {
+    exercise(Case::ParentExport(true));
+}
+#[test]
+fn parent_record_existing_path_refuses_without_overwrite_or_readoption() {
+    exercise(Case::ParentExport(false));
 }
 #[test]
 fn bounded_artifact_join_is_in_parent_witness_not_candidate_marker() {
@@ -54,10 +63,12 @@ fn exercise(case: Case) {
             .into_separated(&output, root.clone())
             .unwrap();
         let shared = group.shared.clone();
+        let context = super::super::super::entry::context(&group).unwrap();
         let (send, reached) = std::sync::mpsc::channel();
         let (release, wait) = std::sync::mpsc::channel();
         let wait = Mutex::new(wait);
         match case {
+            Case::ParentExport(_) => (),
             Case::BoundedArtifact => {
                 *shared.artifact_probe.lock().unwrap() = Some(Arc::new(move |phase| {
                     if phase == ArtifactPhase::BeforeFsync {
@@ -138,7 +149,7 @@ fn exercise(case: Case) {
             ri_peer.send(message(Riz6, usd::T + 600_000)).await.unwrap();
             let running;
             match case {
-                Case::BoundedArtifact => {
+                Case::BoundedArtifact | Case::ParentExport(_) => {
                     until("qualified prefix before bounded export", || {
                         let c = shared.control.lock().unwrap();
                         [Usdrubf, Riz6]
@@ -218,6 +229,25 @@ fn exercise(case: Case) {
             }
             let mut result = (&mut task).await.unwrap().unwrap();
             match case {
+                Case::ParentExport(late) => {
+                    let path = output.join("parent-result.candidate.json");
+                    if late {
+                        assert!(super::super::super::entry::finish_over_budget(
+                            &output, context, result
+                        )
+                        .is_err());
+                        let record: Value =
+                            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                        assert_eq!(record["publication"], "UNPUBLISHED_PARENT_RECORD");
+                    } else {
+                        std::fs::write(&path, b"preexisting-not-trusted").unwrap();
+                        assert!(
+                            super::super::super::entry::finish(&output, context, result).is_err()
+                        );
+                        assert_eq!(std::fs::read(path).unwrap(), b"preexisting-not-trusted");
+                    }
+                    assert!(!output.join("completion.json").exists());
+                }
                 Case::BoundedArtifact => {
                     let pin = result.completion.unwrap();
                     let candidate: Value = serde_json::from_slice(

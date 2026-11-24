@@ -205,6 +205,14 @@ pub fn admit_file(path: &Path, expected_sha256: &str) -> Result<Admitted> {
     )
 }
 impl Admitted {
+    /// Explicit new source/model split; does not alter legacy open/run.
+    pub fn into_separated(
+        self,
+        output: &Path,
+        stop: StopHandle,
+    ) -> Result<crate::primary::separated::Separated> {
+        self.source.into_separated(output, stop)
+    }
     pub fn account_id(&self) -> &str {
         &self.account
     }

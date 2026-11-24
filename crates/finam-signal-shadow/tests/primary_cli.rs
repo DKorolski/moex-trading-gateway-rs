@@ -385,7 +385,12 @@ fn executable_model_commands_are_explicit_and_never_fallback_or_open_a_secret_on
         history.into_os_string(),
         calendar.into_os_string(),
     ];
-    for command in ["validate-ws-primary-models", "observe-ws-primary-models"] {
+    for command in [
+        "validate-ws-primary-models",
+        "observe-ws-primary-models",
+        "validate-separated-imoexf",
+        "observe-separated-imoexf",
+    ] {
         let mut args = extra.to_vec();
         if command.starts_with("observe") {
             args.push(f.path.join("MISSING_SECRET_NEVER_READ").into_os_string());
@@ -422,4 +427,33 @@ fn executable_model_reader_is_file_only_and_rejects_a_missing_cohort() {
         String::from_utf8(output.stderr).unwrap().trim(),
         "models_feature_required"
     );
+}
+
+#[test]
+fn separated_usd_ri_commands_admit_inputs_before_ever_opening_a_credential() {
+    let f = Fixture::new();
+    let input = f.path.join("invalid-frozen.json");
+    std::fs::write(&input, b"{}").unwrap();
+    for name in ["validate-separated-usd-ri", "observe-separated-usd-ri"] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_finam-signal-shadow"));
+        cmd.arg(name).arg(&input).arg("0".repeat(64));
+        if name.starts_with("observe") {
+            cmd.arg(f.path.join("MISSING_SECRET_NEVER_READ"))
+                .arg(f.path.join("NO_SEPARATED_OUTPUT"));
+        }
+        let out = cmd.output().unwrap();
+        assert!(!out.status.success());
+        #[cfg(feature = "models-bridge")]
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap().trim(),
+            "usd_ri_input_admission_refused"
+        );
+        #[cfg(not(feature = "models-bridge"))]
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap().trim(),
+            "models_feature_required"
+        );
+        assert!(out.stdout.is_empty());
+        assert!(!f.path.join("NO_SEPARATED_OUTPUT").exists());
+    }
 }

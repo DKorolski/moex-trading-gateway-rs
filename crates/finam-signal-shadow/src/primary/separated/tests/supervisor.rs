@@ -8,6 +8,7 @@ use tokio_tungstenite::{
     tungstenite::{protocol::Role, Message},
     WebSocketStream,
 };
+mod adapter;
 mod joint;
 mod r1;
 type Clients = Arc<Mutex<BTreeMap<ShadowInstrument, std::collections::VecDeque<Socket>>>>;
@@ -79,6 +80,14 @@ async fn source(
     clients: Clients,
     ready: mpsc::Sender<(ShadowInstrument, Feedback)>,
 ) -> std::result::Result<live::RunReport, live::Cause> {
+    source_with_tail(source, clients, ready, false).await
+}
+async fn source_with_tail(
+    source: SourceOwner,
+    clients: Clients,
+    ready: mpsc::Sender<(ShadowInstrument, Feedback)>,
+    missing_tail: bool,
+) -> std::result::Result<live::RunReport, live::Cause> {
     let SourceOwner {
         instrument: i,
         mut owner,
@@ -112,10 +121,26 @@ async fn source(
             )
         },
         move |job: crate::runner::primary::live::Job, _: StopHandle| async move {
-            let snapshot = crate::primary::additional_models::managed::tests::http_source(
+            let mut snapshot = crate::primary::additional_models::managed::tests::http_source(
                 i,
                 &job.plan().unwrap(),
             );
+            if missing_tail && matches!(job, crate::runner::primary::live::Job::Proof(_)) {
+                let mut evidence = snapshot.evidence().clone();
+                let part = evidence.parts.last_mut().unwrap();
+                let mut body: Value = serde_json::from_str(&part.raw_body).unwrap();
+                body["bars"].as_array_mut().unwrap().pop();
+                part.raw_body = body.to_string();
+                part.declared_body_bytes = Some(part.raw_body.len() as u64);
+                part.response_sha256 = crate::seed::digest(part.raw_body.as_bytes());
+                snapshot = broker_finam::sparse_m10::AdmittedClosedM1Snapshot::admit_for(
+                    i,
+                    evidence,
+                    &job.plan().unwrap(),
+                    chrono::DateTime::from_timestamp_millis(now_ms()).unwrap(),
+                )
+                .unwrap();
+            }
             crate::runner::primary::http::HttpOutcome {
                 result: Ok(snapshot),
                 receipt: crate::runner::primary::http::HttpReceipt {
@@ -172,6 +197,7 @@ fn supervised_case(block_model: bool, imo: bool, full: bool) {
             .unwrap()
         };
         let instruments = group.shared.bindings.keys().copied().collect::<Vec<_>>();
+        let entry_context = super::super::entry::context(&group).unwrap();
         let count = instruments.len();
         let consumer = group.consumer();
         let shared = group.shared.clone();
@@ -315,7 +341,21 @@ fn supervised_case(block_model: bool, imo: bool, full: bool) {
                     && finished.artifact_writer_joined,
                 "{finished:?}"
             );
-            let pin = finished.completion.unwrap();
+            let pin = finished.completion.as_ref().unwrap().clone();
+            if !full {
+                let result = super::super::entry::finish(&output, entry_context.clone(), finished).unwrap();
+                assert_eq!(result["exit_code"], 2);
+                assert_eq!(result["status"], "SEPARATED_JOINED_SNAPSHOT");
+                assert_eq!(result["run_id"], entry_context["run_id"]);
+                let bytes = std::fs::read(output.join("parent-result.candidate.json")).unwrap();
+                assert_eq!(result["parent_record_sha256"], crate::seed::digest(&bytes));
+                let record: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(record["publication"], "UNPUBLISHED_PARENT_RECORD");
+                assert_eq!(record["parent_witness"], serde_json::to_value(&pin).unwrap());
+                assert_eq!(record["context"]["identity"]["bindings"].as_array().unwrap().len(), count);
+                assert_eq!(record["matching_readback_performed"], false);
+                assert!(!output.join("completion.json").exists());
+            }
             let before = reader::file_pins(&output).unwrap();
             let inspected = reader::inspect(&output, &pin).unwrap();
             assert_eq!(inspected["lanes"].as_array().unwrap().len(), count);

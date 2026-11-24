@@ -20,7 +20,7 @@ struct FilePin {
     sha256: String,
     bytes: u64,
 }
-fn read(path: &Path, limit: u64) -> anyhow::Result<Vec<u8>> {
+pub(super) fn read(path: &Path, limit: u64) -> anyhow::Result<Vec<u8>> {
     let m = std::fs::symlink_metadata(path)?;
     ensure!(
         m.is_file() && !m.file_type().is_symlink() && m.len() <= limit,

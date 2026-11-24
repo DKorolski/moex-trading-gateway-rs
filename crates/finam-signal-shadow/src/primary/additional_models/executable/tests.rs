@@ -84,6 +84,24 @@ fn exact_raw_seed_rebuild_then_fresh_admission_has_four_ready_arms_and_no_accoun
         }
     });
 }
+
+#[test]
+fn frozen_executable_admission_can_explicitly_open_native_separated_without_legacy_files() {
+    with_fixture_clock(f::T, || {
+        let bytes = frozen(&draft());
+        let a = admitted(&bytes).unwrap();
+        let d = Dir::new();
+        let path = d.0.join("native-entry");
+        let group = a.into_separated(&path, StopHandle::default()).unwrap();
+        let snapshot = group.consumer().snapshot().unwrap();
+        assert_eq!(snapshot["lanes"].as_array().unwrap().len(), 2);
+        assert!(path.join("canonical.sqlite").is_file());
+        assert!(path.join("models.sqlite").is_file());
+        assert!(!path.join("managed-completion.json").exists());
+        assert!(!path.join("parent-result.candidate.json").exists());
+        assert_eq!(snapshot["full_session_qualified"], false);
+    });
+}
 #[test]
 fn sparse_seed_keeps_nominal_m10_but_empty_m10_and_overlapping_snapshots_refuse() {
     with_fixture_clock(f::T, || {
