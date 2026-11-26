@@ -12,4 +12,7 @@ class LogView(unittest.TestCase):
         first=render(v,ZoneInfo('Europe/Moscow'));v['pid']=102
         second=render(v,ZoneInfo('Europe/Moscow'))
         self.assertIn('pid=101',first);self.assertIn('pid=102',second);self.assertIn('sequence=7',second);self.assertIn('SOURCE_HOLD',second);self.assertIn('CANONICAL_INTEGRITY',second);self.assertNotEqual(first,second)
+    def test_eod_accounting_is_not_a_fake_bar(self):
+        v=dict(schema='finam.md.lifecycle.v1',event='EOD_ACCOUNTED',instrument='imoexf',at_ms=1795680000000,connection_generation=0,timeframe_seconds=600,details=dict(rows=3,empty_slots=1))
+        line=render(v,ZoneInfo('Europe/Moscow'));self.assertIn('tf=600',line);self.assertIn('empty_slots=1',line);self.assertIn('EOD_ACCOUNTED',line)
 if __name__=='__main__':unittest.main()

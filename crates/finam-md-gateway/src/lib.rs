@@ -1,7 +1,8 @@
-//! Independent MD-only M1 source. No model, paper runtime, orders or deployment.
+//! Independent MD-only M1/M10 source. No model, paper runtime, orders or deployment.
 pub mod auth;
 pub mod config;
 pub mod journal;
+pub mod m10;
 pub mod protocol;
 pub mod publication;
 pub mod service;
@@ -30,6 +31,7 @@ pub enum Error {
     RecoveryExhausted,
     LogWrite,
     Stopped,
+    Calendar,
 }
 impl Error {
     pub fn retryable(self) -> bool {

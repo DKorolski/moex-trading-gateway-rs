@@ -20,6 +20,9 @@ GATES = [
     "actual_gateway_sigkill_restart_and_sigterm_join",
     "real_redis_committed_append_reply_loss_is_exactly_once",
     "driver_startup_stop_and_bad_history_never_claim_ready",
+    "m10_redis_restore_prefix_terminal_and_eod_cross_validation",
+    "actual_gateway_m10_session_restart_and_eod",
+    "m10_calendar_hold_does_not_stop_m1_reconnect",
 ]
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
@@ -33,7 +36,10 @@ def main():
     paths = [ROOT / "Cargo.toml", ROOT / "Cargo.lock",
              *sorted((ROOT / "crates/finam-md-gateway").rglob("*.rs")),
              ROOT / "crates/finam-md-gateway/Cargo.toml",
-             ROOT / "scripts/finam_md_log_view.py", Path(__file__).resolve()]
+             ROOT / "scripts/finam_md_log_view.py", Path(__file__).resolve(),
+             ROOT / "crates/broker-finam/src/o2_readonly.rs",
+             ROOT / "crates/broker-finam/src/o2_readonly/observed.rs",
+             ROOT / "crates/broker-finam/src/o2_readonly/observed/primary.rs"]
     def pins():
         return {p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
     before = pins()
@@ -118,13 +124,13 @@ def main():
         raise RuntimeError("test-only upstream seam is present in operational executable")
     if before != pins():
         raise RuntimeError("source changed during qualification")
-    put("SUMMARY.json", json.dumps({"status": "PASS_LOCAL_COMPOSED_M1_NOT_OPERATIONAL_ACCEPTANCE",
+    put("SUMMARY.json", json.dumps({"status": "PASS_LOCAL_MD_M1_M10_NOT_OPERATIONAL_ACCEPTANCE",
         "normal_tests": int(re.search(rb"test result: ok\. (\d+) passed;", normal.stdout).group(1)),
         "explicit_integration_gates": GATES, "fixture_helpers_not_counted": True,
         "source_sha256": before, "traces": traces, "finam_calls": 0, "vps_mutations": 0,
         "process_restart_tested": True, "actual_redis_reply_loss_tested": True,
-        "linux_release": False, "m10_eod_implemented": False,
+        "linux_release": False, "m10_eod_implemented": True,
         "test_only_upstream_absent_from_native_binary": True}, ensure_ascii=False, indent=2).encode())
-    print("PASS_LOCAL_COMPOSED_M1_NOT_OPERATIONAL_ACCEPTANCE", flush=True)
+    print("PASS_LOCAL_MD_M1_M10_NOT_OPERATIONAL_ACCEPTANCE", flush=True)
 if __name__ == "__main__":
     main()

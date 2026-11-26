@@ -32,9 +32,22 @@ pub enum Event {
     Stopped,
     SecurityHold,
     SourceHold,
+    CalendarReady,
+    SessionStarted,
+    M10Published,
+    M10EmptyConfirmed,
+    EodAccounted,
+    M10Recovering,
+    LateBarObserved,
 }
 #[derive(Default, Serialize)]
 pub struct Details {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeframe_seconds: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub empty_slots: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_start_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<Error>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -89,7 +102,7 @@ impl Journal {
             + 1;
         let mut b=serde_json::to_vec(&serde_json::json!({"schema":"finam.md.lifecycle.v1","run_id":self.run,"instrument":self.instrument,"pid":self.pid,"sequence":seq,
     "at_ms":chrono::Utc::now().timestamp_millis(),"elapsed_ms":self.start.elapsed().as_millis(),"connection_generation":generation,"event":event,"details":details,
-    "timeframe_seconds":60,"models_attached":false,"orders":false})).map_err(|_|Error::LogWrite)?;
+    "timeframe_seconds":details.timeframe_seconds.unwrap_or(60),"models_attached":false,"orders":false})).map_err(|_|Error::LogWrite)?;
         b.push(b'\n');
         Ok(b)
     }

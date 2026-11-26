@@ -2,7 +2,7 @@
 //! same closed-route, GET-only client. No retries, redirects or new scheduler.
 use chrono::{SecondsFormat, Utc};
 mod primary;
-pub use primary::PrimaryGetFailure;
+pub use primary::{PrimaryGetFailure, PrimaryScheduleSnapshotV1};
 
 use super::*;
 use crate::sparse_m10::{

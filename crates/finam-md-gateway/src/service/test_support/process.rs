@@ -24,7 +24,7 @@ impl Process {
     fn start(c: &Config, wire: &Wire) -> Self {
         let mut child=Command::new(std::env::current_exe().unwrap())
             .args(["service::test_support::process::fixture_driver_process","--exact","--ignored","--nocapture"])
-            .env("FINAM_MD_DRIVER_FIXTURE",json!({"redis":c.redis_url,"run":c.run_id,"http":wire.http_origin,"ws":wire.ws_origin}).to_string())
+            .env("FINAM_MD_DRIVER_FIXTURE",json!({"redis":c.redis_url,"run":c.run_id,"http":wire.http_origin,"ws":wire.ws_origin,"m10":c.m10}).to_string())
             .stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (tx, rx) = mpsc::channel();
@@ -50,10 +50,13 @@ impl Process {
         }
     }
     async fn ready(&mut self) -> Value {
+        self.event("READY").await
+    }
+    async fn event(&mut self, event: &str) -> Value {
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 while let Ok(v) = self.rx.try_recv() {
-                    if v["event"] == "READY" {
+                    if v["event"] == event {
                         return v;
                     }
                 }
@@ -114,10 +117,11 @@ async fn fixture_driver_process() {
         assert_eq!(u.host_str(), Some("127.0.0.1"));
         assert!(u.port().is_some());
     }
-    let c = config(
+    let mut c = config(
         v["redis"].as_str().unwrap().into(),
         v["run"].as_str().unwrap(),
     );
+    c.m10 = v["m10"].as_bool().unwrap_or(false);
     assert!(c.run_id.starts_with("driver-process-fixture-"));
     c.validate().unwrap();
     let upstream = Arc::new(Upstream {
@@ -138,7 +142,13 @@ async fn fixture_driver_process() {
             ws_origin: ws,
         })),
     });
-    supervise(c, upstream).await.unwrap();
+    if let Err(e) = supervise(c, upstream).await {
+        eprintln!(
+            "{}",
+            json!({"schema":"finam.md.exit.v1","status":"FAILED","reason":e,"orders":false})
+        );
+        std::process::exit(1);
+    }
 }
 
 #[tokio::test]
@@ -205,4 +215,104 @@ async fn actual_gateway_sigkill_restart_and_sigterm_join() {
     );
     assert_eq!(fixture.state.failures.load(Ordering::SeqCst), 0);
     println!("GATEWAY_PROCESS_FIXTURE_PASS different_pids=true SIGKILL=1 retained_prefix=true SIGTERM_join_exit0=true finam=false");
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable local Redis, never operational Redis"]
+async fn actual_gateway_m10_session_restart_and_eod() {
+    use crate::m10::{
+        calendar::Calendar,
+        store::{Session, Store},
+    };
+    let url = std::env::var("FINAM_MD_TEST_REDIS_URL").unwrap();
+    let fixture = Fixture::start().await;
+    fixture.state.http_mode.store(4, Ordering::SeqCst);
+    let mut c = config(
+        url,
+        &format!("driver-process-fixture-m10-{}", std::process::id()),
+    );
+    c.m10 = true;
+    let i = ShadowInstrument::Imoexf;
+    let grant = fixture.upstream.grant().await.unwrap();
+    let wire = fixture.upstream.wire.as_ref().unwrap();
+    let raw = wire.schedule(i, &grant.token).await.unwrap();
+    let cal = Calendar::admit(raw, i, Utc::now().timestamp_millis()).unwrap();
+    let day = *cal.days.keys().next().unwrap();
+    let plan = cal.plan(day).unwrap().unwrap();
+    let db = Store::new(
+        Publisher::connect(&c.redis_url, &c.prefix(), i)
+            .await
+            .unwrap(),
+        &c.prefix(),
+        i,
+    );
+    db.append_session(&Session::Plan(plan.clone()))
+        .await
+        .unwrap();
+    let mut first = Process::start(&c, wire);
+    let pid = first.child.id();
+    let first_event = first.event("M10_PUBLISHED").await;
+    assert_eq!(first_event["timeframe_seconds"], 600);
+    let prefix = db.slot_tail().await.unwrap().unwrap();
+    assert_eq!(prefix.open_ms, plan.labels[0]);
+    assert_eq!(prefix.m1.len(), 2);
+    let (status, _) = first.finish(libc::SIGKILL).await;
+    assert!(!status.success());
+    wait_closed(&fixture.state).await;
+    let mut second = Process::start(&c, wire);
+    assert_ne!(pid, second.child.id());
+    let eod_event = second.event("EOD_ACCOUNTED").await;
+    assert_eq!(eod_event["details"]["rows"], 3);
+    assert_eq!(eod_event["details"]["empty_slots"], 1);
+    let (status, events) = second.finish(libc::SIGTERM).await;
+    assert!(status.success());
+    wait_closed(&fixture.state).await;
+    assert!(events.iter().any(|v| v["event"] == "M10_EMPTY_CONFIRMED"));
+    let Some(Session::Eod(eod)) = db.session().await.unwrap() else {
+        panic!("no retained EOD")
+    };
+    assert!(!eod.complete_bars);
+    assert_eq!(eod.empty_labels, vec![plan.labels[1]]);
+    let slots = db.day_slots(&plan).await.unwrap();
+    assert_eq!(slots[0], prefix);
+    assert_eq!(slots[2].m1.len(), 1);
+    assert!(matches!(slots[2].proof, crate::m10::Proof::Rest(_)));
+    assert_eq!(fixture.state.failures.load(Ordering::SeqCst), 0);
+    println!("M10_PROCESS_FIXTURE_PASS SIGKILL_restart=true immutable_prefix=true empty_not_bar=true terminal_rest=true eod_accounted=true complete_bars=false finam=false");
+}
+#[tokio::test]
+#[ignore = "requires a disposable local Redis, never operational Redis"]
+async fn m10_calendar_hold_does_not_stop_m1_reconnect() {
+    let url = std::env::var("FINAM_MD_TEST_REDIS_URL").unwrap();
+    let fixture = Fixture::start().await;
+    fixture.state.http_mode.store(5, Ordering::SeqCst);
+    let mut c = config(
+        url,
+        &format!("driver-process-fixture-cal-hold-{}", std::process::id()),
+    );
+    c.m10 = true;
+    let wire = fixture.upstream.wire.as_ref().unwrap();
+    let mut child = Process::start(&c, wire);
+    let held = child.event("SOURCE_HOLD").await;
+    assert_eq!(held["timeframe_seconds"], 600);
+    assert_eq!(held["details"]["reason"], "CALENDAR");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.state.live_peers.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    fixture.state.disconnect.notify_one();
+    child.event("TRANSPORT_LOST").await;
+    let ready = child.ready().await;
+    assert_eq!(ready["connection_generation"], 2);
+    let (status, events) = child.finish(libc::SIGTERM).await;
+    assert!(
+        !status.success(),
+        "M10 failure must remain a partial/non-PASS result"
+    );
+    assert!(!events.iter().any(|v| v["event"] == "EOD_ACCOUNTED"));
+    wait_closed(&fixture.state).await;
+    println!("M10_ISOLATION_FIXTURE_PASS calendar_hold=true m1_reconnected_after_hold=true no_false_eod=true partial_exit_nonzero=true finam=false");
 }

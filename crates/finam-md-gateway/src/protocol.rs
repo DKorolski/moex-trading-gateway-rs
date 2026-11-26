@@ -7,7 +7,7 @@ use broker_core::{
 use broker_finam::{FinamWsEnvelope, ShadowInstrument};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-mod strict;
+pub(crate) mod strict;
 #[derive(serde::Deserialize)]
 struct Flag {
     #[serde(default, alias = "isDataSnapshot")]

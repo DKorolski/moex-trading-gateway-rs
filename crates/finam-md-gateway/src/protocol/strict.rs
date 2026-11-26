@@ -66,7 +66,7 @@ impl<'de> Deserialize<'de> for Checked {
         d.deserialize_any(V)
     }
 }
-pub(super) fn parse(s: &str) -> Result<Value> {
+pub(crate) fn parse(s: &str) -> Result<Value> {
     serde_json::from_str::<Checked>(s)
         .map(|v| v.0)
         .map_err(|_| Error::Protocol)

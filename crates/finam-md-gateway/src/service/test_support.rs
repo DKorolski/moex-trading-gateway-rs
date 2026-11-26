@@ -21,6 +21,44 @@ pub(super) struct Wire {
     ws_origin: String,
 }
 impl Wire {
+    pub(super) async fn schedule(
+        &self,
+        i: ShadowInstrument,
+        token: &AccessToken,
+    ) -> Result<broker_finam::PrimaryScheduleSnapshotV1> {
+        let requested_at = Utc::now();
+        let response = self
+            .http
+            .get(format!(
+                "{}/v1/assets/{}/schedule",
+                self.http_origin,
+                i.venue_symbol()
+            ))
+            .bearer_auth(token.as_str())
+            .send()
+            .await
+            .map_err(|_| Error::Read)?;
+        if response.status() != 200 {
+            return Err(Error::Calendar);
+        }
+        let declared_body_bytes = response.content_length();
+        let raw_body = response.text().await.map_err(|_| Error::Calendar)?;
+        let received_at = Utc::now();
+        Ok(broker_finam::PrimaryScheduleSnapshotV1 {
+            endpoint: format!(
+                "https://api.finam.ru/v1/assets/{}/schedule",
+                i.venue_symbol()
+            ),
+            symbol: i.venue_symbol().into(),
+            requested_at,
+            received_at,
+            status: 200,
+            transport_complete: true,
+            declared_body_bytes,
+            response_sha256: crate::digest(raw_body.as_bytes()),
+            raw_body,
+        })
+    }
     pub(super) async fn issue(&self) -> Result<(AccessToken, TokenDetailsResponse)> {
         let response = self
             .http
@@ -274,16 +312,45 @@ async fn http_peer(mut socket: TcpStream, state: Arc<State>) {
             } else {
                 3
             };
-            let rows: Vec<_> = (0..last)
+            let mut rows: Vec<_> = (0..last)
                 .map(|n| state.cut - 180000 + n * 60000)
                 .filter(|t| *t >= start && *t < end)
                 .map(bar)
                 .collect();
+            if state.http_mode.load(Ordering::SeqCst) == 4 {
+                let base = crate::m10::calendar::day_start(Utc::now().timestamp_millis()).unwrap()
+                    - 86400000
+                    + 10 * 3600000;
+                rows = [
+                    base + 60000,
+                    base + 8 * 60000,
+                    base + 29 * 60000,
+                    state.cut - 180000,
+                    state.cut - 120000,
+                    state.cut - 60000,
+                ]
+                .into_iter()
+                .filter(|t| *t >= start && *t < end)
+                .map(bar)
+                .collect();
+            }
+            if state.http_mode.load(Ordering::SeqCst) == 6 {
+                rows.clear();
+            }
             if state.http_mode.load(Ordering::SeqCst) == 3 {
                 json!({"symbol":"IMOEXF@RTSX"})
             } else {
                 json!({"symbol":"IMOEXF@RTSX","bars":rows})
             }
+        }
+        ("GET", "/v1/assets/IMOEXF@RTSX/schedule") => {
+            let base = crate::m10::calendar::day_start(Utc::now().timestamp_millis()).unwrap()
+                - 86400000
+                + 10 * 3600000;
+            json!({"symbol":"IMOEXF@RTSX","sessions":[{"type":if state.http_mode.load(Ordering::SeqCst)==5{"UNKNOWN_SESSION"}else{"CORE_TRADING"},"interval":{
+                "start_time":DateTime::<Utc>::from_timestamp_millis(base).unwrap().to_rfc3339(),
+                "end_time":DateTime::<Utc>::from_timestamp_millis(base+1800000).unwrap().to_rfc3339(),
+            }}]})
         }
         _ => panic!("unexpected fixture HTTP method/path"),
     };
@@ -342,6 +409,7 @@ fn config(url: String, prefix: &str) -> Config {
         instruments: vec![ShadowInstrument::Imoexf],
         run_for_seconds: 60,
         bootstrap_minutes: 5,
+        m10: false,
     }
 }
 async fn wait_cursor(p: &Publisher, expected: i64) -> Record {
@@ -479,7 +547,7 @@ async fn wait_ready(j: &Journal, generation: u64, after_sequence: u64) {
 #[ignore = "requires a disposable local Redis, never operational Redis"]
 async fn driver_startup_stop_and_bad_history_never_claim_ready() {
     let url = std::env::var("FINAM_MD_TEST_REDIS_URL").expect("explicit disposable Redis");
-    for mode in 1..=3 {
+    for mode in [1, 2, 3, 6] {
         let fixture = Fixture::start().await;
         fixture.state.http_mode.store(mode, Ordering::SeqCst);
         let c = Arc::new(config(
@@ -489,6 +557,19 @@ async fn driver_startup_stop_and_bad_history_never_claim_ready() {
         let p = Publisher::connect(&c.redis_url, &c.prefix(), ShadowInstrument::Imoexf)
             .await
             .unwrap();
+        let original = if mode == 6 {
+            let mut r = crate::publication::tests::record();
+            r.open_ms = fixture.state.cut - 120000;
+            r.close_ms = r.open_ms + 60000;
+            let now = Utc::now().timestamp_millis();
+            r.received_at_ms = now;
+            r.finalized_at_ms = now;
+            r.published_at_ms = now;
+            p.publish(&r).await.unwrap();
+            Some(r)
+        } else {
+            None
+        };
         let j = Arc::new(Journal::new(
             "fixture-startup-stop-not-finam".into(),
             ShadowInstrument::Imoexf,
@@ -529,15 +610,23 @@ async fn driver_startup_stop_and_bad_history_never_claim_ready() {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(result.err(), Some(Error::Protocol));
+            assert_eq!(
+                result.err(),
+                Some(if mode == 6 {
+                    Error::CanonicalIntegrity
+                } else {
+                    Error::Protocol
+                })
+            );
         }
         wait_closed(&fixture.state).await;
         assert!(!j.fixture_lines().iter().any(|v| v["event"] == "READY"));
-        assert!(
-            p.checkpoint().await.unwrap().is_none(),
+        assert_eq!(
+            p.checkpoint().await.unwrap(),
+            original,
             "unadmitted data reached canonical Redis"
         );
         assert_eq!(fixture.state.failures.load(Ordering::SeqCst), 0);
     }
-    println!("STARTUP_FIXTURE_PASS auth_stop_lt1s=true resync_stop_lt1s=true bad_history_hold_no_ready=true finam=false");
+    println!("STARTUP_FIXTURE_PASS auth_stop_lt1s=true resync_stop_lt1s=true bad_history_hold_no_ready=true missing_known_m1_hold=true finam=false");
 }

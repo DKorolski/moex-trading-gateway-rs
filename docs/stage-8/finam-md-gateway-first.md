@@ -46,9 +46,9 @@ reconnect/resync, новый процесс gateway после SIGKILL, SIGTERM/
    reconnect/resync, process restart, неоднозначный ответ публикации и STOP.
    Fixture transport не подменяет реальную FINAM-квалификацию. Recovery/clock/
    latency проверяются дальше в необходимом объёме для M10 и bounded smoke.
-2. Добавить canonical sparse M10 и session/terminal/EOD. Не менять границы,
-   не ждать REST-аудит на критическом пути допустимого WS; обязательный recovery
-   остаётся источником недостающих данных. Проверить курсор M1/M10 через restart.
+2. Sparse M10 и session/terminal/EOD реализованы opt-in, с отдельным source-планом
+   и пустыми accounting slots, НЕ свечами. M1/M10 restart локально проверен;
+   реальная EOD-сессия и latency пока не квалифицированы.
 3. Один MD source/publication review, Linux release и точный изолированный
    bounded smoke/soak: реальные бары трёх инструментов, auth rotation,
    reconnect/resubscribe, resync, process restart и сессия с EOD. Сопоставление с
@@ -56,8 +56,8 @@ reconnect/resync, новый процесс gateway после SIGKILL, SIGTERM/
 4. Только после MD-приёмки — один shadow consumer с собственным checkpoint,
    затем остальные. Отказ модели не останавливает gateway или другую модель.
 
-Новая operational установка/запуск ещё не выполнены. M10/EOD пока не реализованы
-этим срезом. Redis server/power-loss durability требует проверки persistence,
+Новая operational установка/запуск ещё не выполнены. M10/EOD имеют только локальную
+квалификацию. Redis server/power-loss durability требует проверки persistence,
 локальный Redis тест этого не доказывает. Утрата всего Redis namespace — не
 обычный process restart и не может считаться доказанным непрерывным prefix.
 

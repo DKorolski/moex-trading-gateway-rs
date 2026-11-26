@@ -14,6 +14,9 @@ pub struct Config {
     pub instruments: Vec<ShadowInstrument>,
     pub run_for_seconds: u64,
     pub bootstrap_minutes: u32,
+    /// Independent source projection only. Never attaches a model.
+    #[serde(default)]
+    pub m10: bool,
 }
 impl Config {
     pub fn parse(b: &[u8]) -> Result<Self> {

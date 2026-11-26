@@ -82,7 +82,7 @@ impl Record {
     pub fn id(&self) -> String {
         format!("{}-0", self.open_ms)
     }
-    fn validate(&self, i: ShadowInstrument) -> Result<()> {
+    pub(crate) fn validate(&self, i: ShadowInstrument) -> Result<()> {
         if self.schema != "finam.md.closed-m1.v1"
             || self.instrument != i
             || self.open_ms < 60000
@@ -94,13 +94,26 @@ impl Record {
         {
             return Err(Error::CanonicalIntegrity);
         }
+        let b = self.to_bar()?;
+        crate::protocol::check(
+            &b,
+            i,
+            chrono::DateTime::from_timestamp_millis(self.received_at_ms).ok_or(Error::Range)?,
+        )?;
+        Ok(())
+    }
+    pub(crate) fn to_bar(&self) -> Result<Bar> {
         let dec = |s: &String| {
             s.parse::<rust_decimal::Decimal>()
                 .map_err(|_| Error::CanonicalIntegrity)
         };
-        let b = Bar {
-            instrument: i.instrument(),
-            source_kind: broker_core::MarketDataSourceKind::Unknown,
+        Ok(Bar {
+            instrument: self.instrument.instrument(),
+            source_kind: if self.source == Origin::WsObserved {
+                broker_core::MarketDataSourceKind::LiveStream
+            } else {
+                broker_core::MarketDataSourceKind::HistoricalPoll
+            },
             timeframe_sec: 60,
             open_ts: chrono::DateTime::from_timestamp_millis(self.open_ms).ok_or(Error::Range)?,
             close_ts: chrono::DateTime::from_timestamp_millis(self.close_ms).ok_or(Error::Range)?,
@@ -110,13 +123,7 @@ impl Record {
             close: dec(&self.close)?,
             volume: dec(&self.volume)?,
             is_final: true,
-        };
-        crate::protocol::check(
-            &b,
-            i,
-            chrono::DateTime::from_timestamp_millis(self.received_at_ms).ok_or(Error::Range)?,
-        )?;
-        Ok(())
+        })
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,7 +138,7 @@ pub struct Publisher {
     stream: String,
     instrument: ShadowInstrument,
 }
-const APPEND: &str = r#"
+pub(crate) const APPEND: &str = r#"
 local kind=redis.call('TYPE',KEYS[1]).ok
 if kind~='none' and kind~='stream' then return {'CORRUPT'} end
 local old=redis.call('XRANGE',KEYS[1],ARGV[1],ARGV[1],'COUNT',1)
@@ -142,7 +149,11 @@ if #old>0 then
  if h==ARGV[2] then return {'DUPLICATE'} else return {'REVISION'} end
 end
 local tail=redis.call('XREVRANGE',KEYS[1],'+','-','COUNT',1)
-if #tail>0 and tonumber(string.match(tail[1][1],'^%d+'))>=tonumber(string.match(ARGV[1],'^%d+')) then return {'REVISION'} end
+if #tail>0 then
+ local tm,ts=string.match(tail[1][1],'^(%d+)%-(%d+)$')
+ local nm,ns=string.match(ARGV[1],'^(%d+)%-(%d+)$')
+ if tonumber(tm)>tonumber(nm) or (tonumber(tm)==tonumber(nm) and tonumber(ts)>=tonumber(ns)) then return {'REVISION'} end
+end
 redis.call('XADD',KEYS[1],ARGV[1],'values_sha256',ARGV[2],'payload',ARGV[3])
 return {'APPENDED'}
 "#;
@@ -177,6 +188,9 @@ impl Publisher {
         let Some(row) = r.ids.first() else {
             return Ok(None);
         };
+        self.decode_row(row).map(Some)
+    }
+    fn decode_row(&self, row: &redis::streams::StreamId) -> Result<Record> {
         if row.map.len() != 2 {
             return Err(Error::CanonicalIntegrity);
         }
@@ -193,7 +207,46 @@ impl Publisher {
         if row.id != v.id() || field("values_sha256")? != v.values_hash()? {
             return Err(Error::CanonicalIntegrity);
         }
-        Ok(Some(v))
+        Ok(v)
+    }
+    pub(crate) fn connection(&self) -> redis::aio::ConnectionManager {
+        self.conn.clone()
+    }
+    pub(crate) async fn range(&self, start: i64, end: i64) -> Result<Vec<Record>> {
+        if end - start != 600000 {
+            return Err(Error::Range);
+        }
+        self.known_range(start, end).await
+    }
+    pub(crate) async fn known_range(&self, start: i64, end: i64) -> Result<Vec<Record>> {
+        if start % 60000 != 0 || end % 60000 != 0 || end <= start || end - start > 900000 {
+            return Err(Error::Range);
+        }
+        let max = ((end - start) / 60000) as usize;
+        let mut c = self.conn.clone();
+        let r: redis::streams::StreamRangeReply = tokio::time::timeout(
+            Duration::from_secs(3),
+            redis::cmd("XRANGE")
+                .arg(&self.stream)
+                .arg(format!("{start}-0"))
+                .arg(format!("{}-0", end - 1))
+                .arg("COUNT")
+                .arg(max + 1)
+                .query_async(&mut c),
+        )
+        .await
+        .map_err(|_| Error::RedisUnavailable)?
+        .map_err(|e: redis::RedisError| {
+            if e.code() == Some("WRONGTYPE") {
+                Error::CanonicalIntegrity
+            } else {
+                Error::RedisUnavailable
+            }
+        })?;
+        if r.ids.len() > max {
+            return Err(Error::CanonicalIntegrity);
+        }
+        r.ids.iter().map(|row| self.decode_row(row)).collect()
     }
     pub async fn checkpoint(&self) -> Result<Option<Record>> {
         self.read("+", "-", true).await

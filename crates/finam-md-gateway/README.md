@@ -1,13 +1,14 @@
-# FINAM MD-only — first M1 increment
+# FINAM independent MD gateway — M1 and opt-in M10/session
 
 Separate bounded executable, with no dependency on `finam-signal-shadow`,
 `finam-shadow-models` or strategy-runtime. Uses existing `broker-finam` HTTP,
 Decimal WS mapping, fixed catalog identities and admitted closed-M1 recovery.
-The shared accepted transport/model code is unchanged.
+Models/numerical code are unchanged. The fixed-origin GET client adds a typed
+completed Schedule GET with a64KiB limit; old GET routes remain unchanged.
 
 This is a development slice, **not operational acceptance or a deployment**.
-M10 production, session/EOD completeness, model attachment and full gateway
-crash/soak qualification are not claimed by this increment.
+M1/M10/session are implemented but not operationally accepted. Linux release,
+real FINAM soak, model attachment and full crash/latency qualification remain.
 
 ## Entry and safety
 
@@ -29,7 +30,8 @@ Required config, with private values supplied locally (never commit them):
   "redis_url": "redis://127.0.0.1:6379/15",
   "instruments": ["imoexf", "usdrubf", "riz6"],
   "run_for_seconds": 900,
-  "bootstrap_minutes": 30
+  "bootstrap_minutes": 30,
+  "m10": true
 }
 ```
 
@@ -38,6 +40,9 @@ isolated instance/namespace and check its persistence; never copy the example
 onto an existing P0 data stream. RIZ6 is explicit, with no automatic rollover.
 
 ## Behaviour
+
+M10 is opt-in (omitted=false); it adds :m10 and :sessions streams, never models.
+See [M10/session contract](../../docs/stage-8/finam-md-m10-session-eod.md).
 
 Each instrument owns its WS connection and Redis cursor. Auth is shared,
 single-flight, checked against actual provider expires_at, readonly, selected
@@ -65,6 +70,8 @@ initial lookback). It reuses the fixed-origin bounded-body GET-only client and
 `AdmittedClosedM1Snapshot::admit_for`: real completeness/length/hash/range checks,
 not `bars.len()==10`, a manufactured receipt or a new history implementation.
 The independent pump queues frames during REST; queue overflow triggers recovery.
+A mandatory recovery snapshot cannot omit an already retained M1 in that range.
+Known absence is integrity, not Timeout; price revisions remain diagnostics.
 
 M1 observations finalize after close+1s from actual buffered data. Original
 network receipt, finalization and publication are distinct retained times.
@@ -80,8 +87,9 @@ Changed/corrupt stored records fail the affected lane. A different healthy
 instrument may proceed; shared account/security failure stops the group.
 
 Retry backoff1/2/4/8/16/30s +/-20%; no lifetime three-reconnect limit.
-The600s physical failure budget resets only on newly published canonical data,
-not a repeated subscribe/pong or duplicate prefix. The run remains bounded.
+The600s physical failure budget resets on new canonical data OR60s of uninterrupted
+bound/resynced operation. Quiet recovery does not require a trade. Repeated
+subscribe/pong/duplicate alone is not recovery. The run remains bounded.
 
 ## Logs
 
@@ -143,7 +151,7 @@ with `-- --ignored --test-threads=1`:
 `fixture_publication_child` is a parent-controlled helper, not a separate gate.
 Do not point these tests at an existing operational Redis.
 
-The next local qualification composes the actual worker/supervisor with cfg(test)
+The local qualification composes the actual worker/supervisor with cfg(test)
 loopback auth/history/WS transports and an actual temporary Redis. It exercises
 reconnect/resync, a new gateway PID after SIGKILL, SIGTERM/join/exit0, and a TCP
 proxy that drops the reply AFTER Redis commits APPENDED. Startup STOP is checked
@@ -152,7 +160,7 @@ The test-only loopback seam is absent from the operational executable. The
 fixture HTTP adapter is not the production fixed-origin HTTP adapter; it supplies
 synthetic FINAM-shaped evidence to the SAME admission and lifecycle driver.
 
-Reproduce all six explicitly selected Redis/composition parent tests, ordinary
+Reproduce all explicitly selected Redis/composition parent tests, ordinary
 unit tests, regressions, clippy/build/viewer checks, and retained evidence:
 
 ```text
@@ -164,6 +172,6 @@ It never calls FINAM or the VPS. Redis is nonpersistent FOR FIXTURES ONLY.
 
 The tests do not prove real FINAM latency/rotation/soak, all gateway IO crash
 frontiers, Linux/systemd behaviour, Redis server/power-loss durability, canonical
-M10/terminal/EOD or model parity. Those remain explicit acceptance work. Do not
+real terminal/EOD delivery or model parity. Those remain explicit acceptance work. Do not
 attach shadow or advertise operational readiness. Do not reboot the VPS or
 fault-inject P0.

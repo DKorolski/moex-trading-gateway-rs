@@ -10,6 +10,20 @@ pub enum PrimaryGetFailure {
     Integrity,
     Unknown,
 }
+/// Exact completed Schedule GET; no model/session-date policy in transport.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrimaryScheduleSnapshotV1 {
+    pub endpoint: String,
+    pub symbol: String,
+    pub requested_at: chrono::DateTime<Utc>,
+    pub received_at: chrono::DateTime<Utc>,
+    pub status: u16,
+    pub transport_complete: bool,
+    pub declared_body_bytes: Option<u64>,
+    pub response_sha256: String,
+    pub raw_body: String,
+}
 
 fn status(code: u16) -> Result<(), PrimaryGetFailure> {
     match code {
@@ -35,12 +49,19 @@ async fn complete(
     request: reqwest::RequestBuilder,
     attempts: &AtomicU64,
 ) -> Result<(String, Option<u64>), PrimaryGetFailure> {
+    complete_bounded(request, attempts, SNAPSHOT_MAX_BODY_BYTES).await
+}
+async fn complete_bounded(
+    request: reqwest::RequestBuilder,
+    attempts: &AtomicU64,
+    limit: usize,
+) -> Result<(String, Option<u64>), PrimaryGetFailure> {
     attempts.fetch_add(1, Ordering::SeqCst);
     let mut response = request.send().await.map_err(transport)?;
     status(response.status().as_u16())?;
     let declared = response.content_length();
-    let mut body = CompletedBody::new(200, declared, SNAPSHOT_MAX_BODY_BYTES)
-        .map_err(|_| PrimaryGetFailure::Integrity)?;
+    let mut body =
+        CompletedBody::new(200, declared, limit).map_err(|_| PrimaryGetFailure::Integrity)?;
     while let Some(chunk) = response.chunk().await.map_err(transport)? {
         body.push(&chunk)
             .map_err(|_| PrimaryGetFailure::Integrity)?;
@@ -52,6 +73,42 @@ async fn complete(
 }
 
 impl Stage8bP1fO2GetOnlyClientV1 {
+    /// Same fixed-origin GET-only client; tighter 64KiB calendar body limit.
+    pub async fn fetch_schedule_primary(
+        &self,
+        token: &AccessToken,
+        attempts: &AtomicU64,
+    ) -> Result<PrimaryScheduleSnapshotV1, PrimaryGetFailure> {
+        if token.is_empty() {
+            return Err(PrimaryGetFailure::Authentication);
+        }
+        let url = self
+            .render_and_validate(&Stage8bP1fO2GetRouteV1::AssetSchedule)
+            .map_err(|_| PrimaryGetFailure::Integrity)?;
+        let endpoint = url.as_str().to_owned();
+        let requested_at = Utc::now();
+        let (raw_body, declared_body_bytes) = complete_bounded(
+            self.http.get(url).bearer_auth(token.as_str()),
+            attempts,
+            65536,
+        )
+        .await?;
+        let received_at = Utc::now();
+        if received_at < requested_at {
+            return Err(PrimaryGetFailure::Integrity);
+        }
+        Ok(PrimaryScheduleSnapshotV1 {
+            endpoint,
+            symbol: self.venue_symbol.clone(),
+            requested_at,
+            received_at,
+            status: 200,
+            transport_complete: true,
+            declared_body_bytes,
+            response_sha256: lower_hex(&Sha256::digest(raw_body.as_bytes())),
+            raw_body,
+        })
+    }
     /// One real bounded-body GET, no retries/redirects/alternate origin. The
     /// outer command owner supplies STOP and the total <=5s deadline.
     pub async fn fetch_closed_m1_primary(
@@ -187,6 +244,20 @@ mod tests {
         )
         .await;
         assert!(complete(request, &AtomicU64::new(0)).await.is_err());
+        task.await.unwrap();
+    }
+    #[tokio::test]
+    async fn tight_schedule_body_limit_rejects_declared_oversize() {
+        let (request, task) = server(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 65537\r\nConnection: close\r\n\r\n".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            complete_bounded(request, &AtomicU64::new(0), 65536)
+                .await
+                .err(),
+            Some(PrimaryGetFailure::Integrity)
+        );
         task.await.unwrap();
     }
 }

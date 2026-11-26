@@ -4,8 +4,8 @@ import argparse,json,sys
 from collections import deque
 from datetime import datetime
 from zoneinfo import ZoneInfo
-EVENTS=set('START REDIS_CONNECTED CHECKPOINT_LOADED AUTH_READY WS_CONNECTING WS_CONNECTED HANDSHAKE SUBSCRIBE_SENT BARS_SUBSCRIPTION_BOUND BARS_RECEIVED RESYNC_STARTED RESYNC_COMPLETED READY BAR_PUBLISHED DUPLICATE_SUPPRESSED REVISION_OBSERVED TRANSPORT_LOST BACKOFF HEARTBEAT STOPPED SECURITY_HOLD SOURCE_HOLD'.split())
-REASONS=set('CONFIG INPUT_FILE CLOCK AUTH_UNAVAILABLE AUTH_BINDING AUTH_LIFETIME CONNECT READ SEND CLOSED HEARTBEAT SUBSCRIBE_TIMEOUT PROTOCOL BACKPRESSURE REDIS_UNAVAILABLE CANONICAL_INTEGRITY NUMERIC RANGE RECOVERY_EXHAUSTED LOG_WRITE STOPPED'.split())
+EVENTS=set('START REDIS_CONNECTED CHECKPOINT_LOADED AUTH_READY WS_CONNECTING WS_CONNECTED HANDSHAKE SUBSCRIBE_SENT BARS_SUBSCRIPTION_BOUND BARS_RECEIVED RESYNC_STARTED RESYNC_COMPLETED READY BAR_PUBLISHED DUPLICATE_SUPPRESSED REVISION_OBSERVED TRANSPORT_LOST BACKOFF HEARTBEAT STOPPED SECURITY_HOLD SOURCE_HOLD CALENDAR_READY SESSION_STARTED M10_PUBLISHED M10_EMPTY_CONFIRMED EOD_ACCOUNTED M10_RECOVERING LATE_BAR_OBSERVED'.split())
+REASONS=set('CONFIG INPUT_FILE CLOCK AUTH_UNAVAILABLE AUTH_BINDING AUTH_LIFETIME CONNECT READ SEND CLOSED HEARTBEAT SUBSCRIBE_TIMEOUT PROTOCOL BACKPRESSURE REDIS_UNAVAILABLE CANONICAL_INTEGRITY NUMERIC RANGE RECOVERY_EXHAUSTED LOG_WRITE STOPPED CALENDAR'.split())
 def render(v,tz):
     if v.get('schema')!='finam.md.lifecycle.v1' or v.get('event') not in EVENTS or v.get('instrument') not in ('imoexf','usdrubf','riz6'):return None
     at=v.get('at_ms');generation=v.get('connection_generation')
@@ -15,10 +15,11 @@ def render(v,tz):
     for k in ('pid','sequence'):
         if type(v.get(k)) is int:fields.append(k+'='+str(v[k]))
     fields.extend(['gen='+str(generation),v['event']])
+    if type(v.get('timeframe_seconds')) is int:fields.append('tf='+str(v['timeframe_seconds']))
     details=v.get('details',{})
     if not isinstance(details,dict):return None
     if details.get('reason') in REASONS:fields.append('reason='+details['reason'])
-    for k in ('rows','cursor_open_ms','last_open_ms','delay_ms','auth_generation','history_snapshot_rows'):
+    for k in ('rows','cursor_open_ms','last_open_ms','delay_ms','auth_generation','history_snapshot_rows','empty_slots','session_start_ms'):
         if type(details.get(k)) is int:fields.append(k+'='+str(details[k]))
     if type(details.get('fresh_bar_observed')) is bool:fields.append('fresh_bar='+str(details['fresh_bar_observed']).lower())
     return ' | '.join(fields)
