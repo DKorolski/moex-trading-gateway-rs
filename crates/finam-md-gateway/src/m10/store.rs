@@ -7,10 +7,12 @@ use crate::{
 use broker_finam::ShadowInstrument;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+mod commit;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Eod {
     pub schema: String,
+    pub scope: String,
     pub plan: Plan,
     pub slots_sha256: String,
     pub slot_count: usize,
@@ -37,7 +39,8 @@ impl Eod {
             .map(|s| s.open_ms)
             .collect::<Vec<_>>();
         let v = Self {
-            schema: "finam.md.eod-accounted.v1".into(),
+            schema: "finam.md.eod-accounted.v2".into(),
+            scope: "retained_plan_inventory_only".into(),
             plan,
             slots_sha256: digest(
                 &serde_json::to_vec(&slots).map_err(|_| Error::CanonicalIntegrity)?,
@@ -52,7 +55,8 @@ impl Eod {
     }
     pub fn validate(&self) -> Result<()> {
         self.plan.validate()?;
-        if self.schema != "finam.md.eod-accounted.v1"
+        if self.schema != "finam.md.eod-accounted.v2"
+            || self.scope != "retained_plan_inventory_only"
             || self.completed_at_ms < self.plan.close_ms() + 1000
             || self.slot_count != self.plan.labels.len()
             || self.complete_bars != self.empty_labels.is_empty()
@@ -92,6 +96,7 @@ impl Session {
             Self::Eod(e) => Ok(digest(
                 &serde_json::to_vec(&(
                     &e.schema,
+                    &e.scope,
                     e.plan.fingerprint()?,
                     &e.slots_sha256,
                     e.slot_count,
@@ -108,6 +113,8 @@ pub(crate) struct Store {
     slots: String,
     sessions: String,
     instrument: ShadowInstrument,
+    frontier: String,
+    cache: tokio::sync::Mutex<Option<commit::VerifiedPrefix>>,
 }
 impl Store {
     pub fn new(source: Publisher, prefix: &str, i: ShadowInstrument) -> Self {
@@ -117,6 +124,8 @@ impl Store {
             slots: format!("{base}:m10"),
             sessions: format!("{base}:sessions"),
             instrument: i,
+            frontier: format!("{base}:m10-frontier"),
+            cache: tokio::sync::Mutex::new(None),
         }
     }
     async fn rows(
@@ -168,6 +177,7 @@ impl Store {
         }
         Ok(s)
     }
+    #[cfg(test)]
     pub async fn slot_tail(&self) -> Result<Option<Slot>> {
         self.rows(&self.slots, "+", "-", true, 1)
             .await?
@@ -246,25 +256,11 @@ impl Store {
             _ => Err(Error::CanonicalIntegrity),
         }
     }
+    #[cfg(test)]
     pub async fn append_slot(&self, s: &Slot, plan: &Plan) -> Result<Published> {
         s.validate(plan)?;
-        let id = format!("{}-0", s.open_ms);
-        let sha = s.fingerprint()?;
-        let status = self
-            .append(
-                &self.slots,
-                &id,
-                &sha,
-                &serde_json::to_string(s).map_err(|_| Error::CanonicalIntegrity)?,
-            )
-            .await?;
-        let rows = self.rows(&self.slots, &id, &id, false, 1).await?;
-        let retained = self.decode_slot(rows.first().ok_or(Error::CanonicalIntegrity)?)?;
-        retained.validate(plan)?;
-        if retained.fingerprint() != Ok(sha) {
-            return Err(Error::CanonicalIntegrity);
-        }
-        Ok(status)
+        let inventory = self.source.inventory(s.open_ms, s.close_ms).await?;
+        self.commit_slot(s, plan, inventory).await
     }
     pub async fn append_session(&self, s: &Session) -> Result<Published> {
         match s {

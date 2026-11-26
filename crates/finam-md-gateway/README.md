@@ -43,6 +43,8 @@ onto an existing P0 data stream. RIZ6 is explicit, with no automatic rollover.
 
 M10 is opt-in (omitted=false); it adds :m10 and :sessions streams, never models.
 See [M10/session contract](../../docs/stage-8/finam-md-m10-session-eod.md).
+R1 adds :m10-frontier metadata and a guarded current-M1 inventory commit.
+See [R1 corrections and schema notes](../../docs/stage-8/finam-md-source-r1-corrections.md).
 
 Each instrument owns its WS connection and Redis cursor. Auth is shared,
 single-flight, checked against actual provider expires_at, readonly, selected
@@ -74,7 +76,9 @@ A mandatory recovery snapshot cannot omit an already retained M1 in that range.
 Known absence is integrity, not Timeout; price revisions remain diagnostics.
 
 M1 observations finalize after close+1s from actual buffered data. Original
-network receipt, finalization and publication are distinct retained times.
+network receipt, finalization and candidate creation are distinct retained times.
+The separate confirmed_at_ms receipt/log is post-append/readback, not a consumer
+receipt or a measured delivery SLA. R1 uses M1/M10/EOD v2; no implicit R0 migration.
 An original forming receipt is **not moved** beyond candle close. This is an
 as-observed publication cutoff, not proof of no later provider revision.
 
@@ -87,9 +91,11 @@ Changed/corrupt stored records fail the affected lane. A different healthy
 instrument may proceed; shared account/security failure stops the group.
 
 Retry backoff1/2/4/8/16/30s +/-20%; no lifetime three-reconnect limit.
-The600s physical failure budget resets on new canonical data OR60s of uninterrupted
-bound/resynced operation. Quiet recovery does not require a trade. Repeated
-subscribe/pong/duplicate alone is not recovery. The run remains bounded.
+After failure,600s bounds unresolved finite recovery commands, not DATA silence.
+It resets on canonical progress OR60s uninterrupted handshake/SUBSCRIBE-send/
+resynced physical observation with heartbeat. TRANSPORT_OBSERVING is NOT READY:
+DATA binding is still required. Backoff is capped AFTER jitter at30s/remaining
+budget. The overall bounded run and STOP remain separate from recovery.
 
 ## Logs
 

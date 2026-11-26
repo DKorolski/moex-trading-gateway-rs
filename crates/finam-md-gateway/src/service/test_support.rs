@@ -157,6 +157,8 @@ struct State {
     failures: AtomicUsize,
     http_mode: AtomicUsize,
     disconnect: Notify,
+    history_entered: Notify,
+    history_release: Notify,
 }
 pub(super) struct Fixture {
     pub(super) upstream: Arc<Upstream>,
@@ -186,6 +188,8 @@ impl Fixture {
             failures: AtomicUsize::new(0),
             http_mode: AtomicUsize::new(0),
             disconnect: Notify::new(),
+            history_entered: Notify::new(),
+            history_release: Notify::new(),
         });
         let hstate = state.clone();
         let http_task = tokio::spawn(async move {
@@ -297,6 +301,10 @@ async fn http_peer(mut socket: TcpStream, state: Arc<State>) {
             if state.http_mode.load(Ordering::SeqCst) == 2 {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
+            if state.http_mode.load(Ordering::SeqCst) == 7 {
+                state.history_entered.notify_one();
+                state.history_release.notified().await;
+            }
             let u = reqwest::Url::parse(&format!("http://fixture{path}")).unwrap();
             let mut start = 0;
             let mut end = 0;
@@ -317,7 +325,7 @@ async fn http_peer(mut socket: TcpStream, state: Arc<State>) {
                 .filter(|t| *t >= start && *t < end)
                 .map(bar)
                 .collect();
-            if state.http_mode.load(Ordering::SeqCst) == 4 {
+            if matches!(state.http_mode.load(Ordering::SeqCst), 4 | 8) {
                 let base = crate::m10::calendar::day_start(Utc::now().timestamp_millis()).unwrap()
                     - 86400000
                     + 10 * 3600000;
@@ -337,6 +345,9 @@ async fn http_peer(mut socket: TcpStream, state: Arc<State>) {
             if state.http_mode.load(Ordering::SeqCst) == 6 {
                 rows.clear();
             }
+            if state.http_mode.load(Ordering::SeqCst) == 7 {
+                rows.clear();
+            }
             if state.http_mode.load(Ordering::SeqCst) == 3 {
                 json!({"symbol":"IMOEXF@RTSX"})
             } else {
@@ -349,7 +360,7 @@ async fn http_peer(mut socket: TcpStream, state: Arc<State>) {
                 + 10 * 3600000;
             json!({"symbol":"IMOEXF@RTSX","sessions":[{"type":if state.http_mode.load(Ordering::SeqCst)==5{"UNKNOWN_SESSION"}else{"CORE_TRADING"},"interval":{
                 "start_time":DateTime::<Utc>::from_timestamp_millis(base).unwrap().to_rfc3339(),
-                "end_time":DateTime::<Utc>::from_timestamp_millis(base+1800000).unwrap().to_rfc3339(),
+                "end_time":DateTime::<Utc>::from_timestamp_millis(base+if state.http_mode.load(Ordering::SeqCst)==8{2400000}else{1800000}).unwrap().to_rfc3339(),
             }}]})
         }
         _ => panic!("unexpected fixture HTTP method/path"),
@@ -359,6 +370,150 @@ async fn http_peer(mut socket: TcpStream, state: Arc<State>) {
     socket.write_all(header.as_bytes()).await.unwrap();
     socket.write_all(&body).await.unwrap();
     socket.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable local Redis, never operational Redis"]
+async fn m10_http_barrier_detects_m1_arriving_during_rest() {
+    use crate::m10::{
+        calendar::Calendar,
+        store::{Session, Store},
+    };
+    let url = std::env::var("FINAM_MD_TEST_REDIS_URL").unwrap();
+    let fixture = Fixture::start().await;
+    fixture.state.http_mode.store(7, Ordering::SeqCst);
+    let c = Arc::new(config(
+        url.clone(),
+        &format!("r1-http-fixture-{}", std::process::id()),
+    ));
+    let i = ShadowInstrument::Imoexf;
+    let grant = fixture.upstream.grant().await.unwrap();
+    let raw = fixture.upstream.schedule(i, &grant.token).await.unwrap();
+    let cal = Calendar::admit(raw, i, Utc::now().timestamp_millis()).unwrap();
+    let p = cal.plan(*cal.days.keys().next().unwrap()).unwrap().unwrap();
+    let db = Store::new(
+        Publisher::connect(&url, &c.prefix(), i).await.unwrap(),
+        &c.prefix(),
+        i,
+    );
+    db.append_session(&Session::Plan(p.clone())).await.unwrap();
+    let j = Arc::new(Journal::new("fixture-r1-rest-race-not-finam".into(), i));
+    let (_coverage, rx) = watch::channel(None);
+    let (_stop, stop) = watch::channel(false);
+    let task = tokio::spawn(crate::m10::run(
+        c.clone(),
+        fixture.upstream.clone(),
+        i,
+        j.clone(),
+        rx,
+        stop,
+    ));
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        fixture.state.history_entered.notified(),
+    )
+    .await
+    .unwrap();
+    let mut bar = crate::publication::tests::record().to_bar().unwrap();
+    bar.open_ts = DateTime::<Utc>::from_timestamp_millis(p.labels[0] + 60000).unwrap();
+    bar.close_ts = bar.open_ts + chrono::Duration::minutes(1);
+    let now = Utc::now().timestamp_millis();
+    let row = Record::from_bar(&bar, i, Origin::WsObserved, now, now, 1).unwrap();
+    let writer = Publisher::connect(&url, &c.prefix(), i).await.unwrap();
+    writer.publish(&row).await.unwrap();
+    // An unrelated healthy lane makes progress while REST is still blocked.
+    let peer = ShadowInstrument::Usdrubf;
+    let mut other = row.clone();
+    other.instrument = peer;
+    let healthy = Publisher::connect(&url, &c.prefix(), peer).await.unwrap();
+    healthy.publish(&other).await.unwrap();
+    assert_eq!(healthy.checkpoint().await.unwrap(), Some(other));
+    fixture.state.history_release.notify_one();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .err(),
+        Some(Error::CanonicalIntegrity)
+    );
+    assert!(db.slot_tail().await.unwrap().is_none());
+    assert!(matches!(
+        db.session().await.unwrap(),
+        Some(Session::Plan(_))
+    ));
+    assert!(!j
+        .fixture_lines()
+        .iter()
+        .any(|v| v["event"] == "M10_EMPTY_CONFIRMED" || v["event"] == "EOD_ACCOUNTED"));
+    println!("R1_HTTP_RACE_PASS delayed_rest=true new_known_m1=true no_false_empty_or_eod=true healthy_peer_progress=true finam=false");
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable local Redis, never operational Redis"]
+async fn refreshed_inventory_after_eod_is_explicit_conflict_without_rewrite() {
+    use crate::m10::{
+        calendar::Calendar,
+        store::{Eod, Session, Store},
+        Slot,
+    };
+    let url = std::env::var("FINAM_MD_TEST_REDIS_URL").unwrap();
+    let fixture = Fixture::start().await;
+    fixture.state.http_mode.store(4, Ordering::SeqCst);
+    let c = Arc::new(config(
+        url.clone(),
+        &format!("r1-eod-fixture-{}", std::process::id()),
+    ));
+    let i = ShadowInstrument::Imoexf;
+    let grant = fixture.upstream.grant().await.unwrap();
+    let cal = Calendar::admit(
+        fixture.upstream.schedule(i, &grant.token).await.unwrap(),
+        i,
+        Utc::now().timestamp_millis(),
+    )
+    .unwrap();
+    let p = cal.plan(*cal.days.keys().next().unwrap()).unwrap().unwrap();
+    let db = Store::new(
+        Publisher::connect(&url, &c.prefix(), i).await.unwrap(),
+        &c.prefix(),
+        i,
+    );
+    db.append_session(&Session::Plan(p.clone())).await.unwrap();
+    for &label in &p.labels {
+        let start = DateTime::<Utc>::from_timestamp_millis(label).unwrap();
+        let end = start + chrono::Duration::minutes(10);
+        let request = ClosedM1RequestPlan::new(start, end, vec![end]).unwrap();
+        let raw = fixture
+            .upstream
+            .history(i, &grant.token, &request)
+            .await
+            .unwrap();
+        let slot = Slot::rest(&p, label, raw, Utc::now().timestamp_millis()).unwrap();
+        db.append_slot(&slot, &p).await.unwrap();
+    }
+    let e = Eod::build(
+        p.clone(),
+        db.day_slots(&p).await.unwrap(),
+        Utc::now().timestamp_millis(),
+    )
+    .unwrap();
+    db.append_session(&Session::Eod(e.clone())).await.unwrap();
+    fixture.state.http_mode.store(8, Ordering::SeqCst);
+    let j = Arc::new(Journal::new("fixture-r1-eod-change-not-finam".into(), i));
+    let (_tx, rx) = watch::channel(None);
+    let (_stop, stop) = watch::channel(false);
+    assert_eq!(
+        crate::m10::run(c, fixture.upstream.clone(), i, j.clone(), rx, stop)
+            .await
+            .err(),
+        Some(Error::Calendar)
+    );
+    assert!(j
+        .fixture_lines()
+        .iter()
+        .any(|v| v["event"] == "EOD_INVENTORY_CONFLICT"));
+    assert_eq!(db.session().await.unwrap(), Some(Session::Eod(e)));
+    println!("R1_EOD_SCOPE_PASS changed_inventory_conflict=true old_eod_immutable=true no_new_day_credit=true finam=false");
 }
 async fn ws_peer(socket: TcpStream, state: Arc<State>) {
     let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
@@ -564,7 +719,7 @@ async fn driver_startup_stop_and_bad_history_never_claim_ready() {
             let now = Utc::now().timestamp_millis();
             r.received_at_ms = now;
             r.finalized_at_ms = now;
-            r.published_at_ms = now;
+            r.candidate_at_ms = now;
             p.publish(&r).await.unwrap();
             Some(r)
         } else {

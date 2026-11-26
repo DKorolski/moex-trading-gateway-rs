@@ -27,7 +27,7 @@ pub(crate) async fn run(
     coverage: watch::Receiver<Option<Coverage>>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut failure: Option<Instant> = None;
+    let recovery = crate::recovery::Recovery::default();
     let mut calendar = None;
     let mut store_cache = None;
     let mut refresh = Instant::now();
@@ -66,7 +66,22 @@ pub(crate) async fn run(
                 }
                 previous => {
                     let after = match previous {
-                        Some(Session::Eod(e)) => Some(e.plan.day_start_ms),
+                        Some(Session::Eod(e)) => {
+                            if let Err(error) = e.plan.check_current(cal, now) {
+                                j.emit(
+                                    Event::EodInventoryConflict,
+                                    0,
+                                    Details {
+                                        timeframe_seconds: Some(600),
+                                        session_start_ms: Some(e.plan.day_start_ms),
+                                        reason: Some(error),
+                                        ..Default::default()
+                                    },
+                                )?;
+                                return Err(error);
+                            }
+                            Some(e.plan.day_start_ms)
+                        }
                         _ => None,
                     };
                     let today = calendar::day_start(now)?;
@@ -91,21 +106,7 @@ pub(crate) async fn run(
                     p
                 }
             };
-            let tail = store.slot_tail().await?;
-            let next = match tail {
-                Some(s) if s.day_start_ms == plan.day_start_ms => {
-                    s.validate(&plan)?;
-                    plan.labels
-                        .iter()
-                        .position(|v| *v == s.open_ms)
-                        .ok_or(Error::CanonicalIntegrity)?
-                        + 1
-                }
-                Some(s) if s.day_start_ms > plan.day_start_ms => {
-                    return Err(Error::CanonicalIntegrity)
-                }
-                _ => 0,
-            };
+            let next = store.next_index(&plan).await?;
             if next == plan.labels.len() {
                 if now < plan.close_ms() + 1000 {
                     return Ok(());
@@ -130,6 +131,8 @@ pub(crate) async fn run(
                         rows: Some(retained.slot_count),
                         empty_slots: Some(retained.empty_labels.len()),
                         last_open_ms: retained.plan.labels.last().copied(),
+                        confirmed_at_ms: Some(chrono::Utc::now().timestamp_millis()),
+                        full_day_attested: Some(false),
                         ..Default::default()
                     },
                 )?;
@@ -167,7 +170,8 @@ pub(crate) async fn run(
                 let raw = upstream.history(i, &grant.token, &request).await?;
                 Slot::rest(&plan, label, raw, chrono::Utc::now().timestamp_millis())?
             };
-            let revised = candidate.compare_known(&rows)?;
+            let current = store.source.inventory(label, label + 600000).await?;
+            let revised = candidate.compare_known(&current.rows)?;
             if revised > 0 {
                 j.emit(
                     Event::RevisionObserved,
@@ -183,7 +187,7 @@ pub(crate) async fn run(
             if !upstream.authorization_alive(chrono::Utc::now().timestamp_millis()) {
                 return Err(Error::AuthUnavailable);
             }
-            let outcome = store.append_slot(&candidate, &plan).await?;
+            let outcome = store.commit_slot(&candidate, &plan, current).await?;
             if outcome != Published::ExactDuplicate {
                 j.emit(
                     if candidate.bar.is_some() {
@@ -197,27 +201,24 @@ pub(crate) async fn run(
                         last_open_ms: Some(label),
                         rows: Some(candidate.m1.len()),
                         finalized_at_ms: Some(candidate.checked_at_ms),
+                        confirmed_at_ms: Some(chrono::Utc::now().timestamp_millis()),
                         ..Default::default()
                     },
                 )?;
             }
             Ok::<(), Error>(())
         };
-        let result =
-            tokio::select! {biased;_=crate::service::wait_stop(&mut stop)=>return Ok(()),r=step=>r};
+        let result = tokio::select! {biased;_=crate::service::wait_stop(&mut stop)=>return Ok(()),r=recovery.limit(step)=>r};
         let delay = match result {
             Ok(()) => {
-                failure = None;
+                recovery.progressed();
                 Duration::from_secs(1)
             }
             Err(e) if e.retryable() => {
                 if e == Error::RedisUnavailable {
                     store_cache = None;
                 }
-                let at = *failure.get_or_insert_with(Instant::now);
-                if at.elapsed() >= Duration::from_secs(600) {
-                    return Err(Error::RecoveryExhausted);
-                }
+                recovery.failed()?;
                 // Physical M1 pump is a separate task and is not blocked here.
                 j.emit(
                     Event::M10Recovering,
@@ -225,11 +226,11 @@ pub(crate) async fn run(
                     Details {
                         timeframe_seconds: Some(600),
                         reason: Some(e),
-                        delay_ms: Some(5000),
+                        delay_ms: Some(recovery.cap(Duration::from_secs(5)).as_millis() as u64),
                         ..Default::default()
                     },
                 )?;
-                Duration::from_secs(5)
+                recovery.cap(Duration::from_secs(5))
             }
             Err(e) => return Err(e),
         };

@@ -4,8 +4,8 @@ import argparse,json,sys
 from collections import deque
 from datetime import datetime
 from zoneinfo import ZoneInfo
-EVENTS=set('START REDIS_CONNECTED CHECKPOINT_LOADED AUTH_READY WS_CONNECTING WS_CONNECTED HANDSHAKE SUBSCRIBE_SENT BARS_SUBSCRIPTION_BOUND BARS_RECEIVED RESYNC_STARTED RESYNC_COMPLETED READY BAR_PUBLISHED DUPLICATE_SUPPRESSED REVISION_OBSERVED TRANSPORT_LOST BACKOFF HEARTBEAT STOPPED SECURITY_HOLD SOURCE_HOLD CALENDAR_READY SESSION_STARTED M10_PUBLISHED M10_EMPTY_CONFIRMED EOD_ACCOUNTED M10_RECOVERING LATE_BAR_OBSERVED'.split())
-REASONS=set('CONFIG INPUT_FILE CLOCK AUTH_UNAVAILABLE AUTH_BINDING AUTH_LIFETIME CONNECT READ SEND CLOSED HEARTBEAT SUBSCRIBE_TIMEOUT PROTOCOL BACKPRESSURE REDIS_UNAVAILABLE CANONICAL_INTEGRITY NUMERIC RANGE RECOVERY_EXHAUSTED LOG_WRITE STOPPED CALENDAR'.split())
+EVENTS=set('START REDIS_CONNECTED CHECKPOINT_LOADED AUTH_READY WS_CONNECTING WS_CONNECTED HANDSHAKE SUBSCRIBE_SENT BARS_SUBSCRIPTION_BOUND BARS_RECEIVED RESYNC_STARTED RESYNC_COMPLETED READY BAR_PUBLISHED DUPLICATE_SUPPRESSED REVISION_OBSERVED TRANSPORT_LOST BACKOFF HEARTBEAT STOPPED SECURITY_HOLD SOURCE_HOLD CALENDAR_READY SESSION_STARTED M10_PUBLISHED M10_EMPTY_CONFIRMED EOD_ACCOUNTED M10_RECOVERING LATE_BAR_OBSERVED EOD_INVENTORY_CONFLICT TRANSPORT_OBSERVING'.split())
+REASONS=set('CONFIG INPUT_FILE CLOCK AUTH_UNAVAILABLE AUTH_BINDING AUTH_LIFETIME CONNECT READ SEND CLOSED HEARTBEAT SUBSCRIBE_TIMEOUT PROTOCOL BACKPRESSURE REDIS_UNAVAILABLE CANONICAL_INTEGRITY NUMERIC RANGE RECOVERY_EXHAUSTED LOG_WRITE STOPPED CALENDAR INVENTORY_CHANGED PROJECTION_CHANGED'.split())
 def render(v,tz):
     if v.get('schema')!='finam.md.lifecycle.v1' or v.get('event') not in EVENTS or v.get('instrument') not in ('imoexf','usdrubf','riz6'):return None
     at=v.get('at_ms');generation=v.get('connection_generation')
@@ -19,9 +19,10 @@ def render(v,tz):
     details=v.get('details',{})
     if not isinstance(details,dict):return None
     if details.get('reason') in REASONS:fields.append('reason='+details['reason'])
-    for k in ('rows','cursor_open_ms','last_open_ms','delay_ms','auth_generation','history_snapshot_rows','empty_slots','session_start_ms'):
+    for k in ('rows','cursor_open_ms','last_open_ms','delay_ms','auth_generation','history_snapshot_rows','empty_slots','session_start_ms','confirmed_at_ms'):
         if type(details.get(k)) is int:fields.append(k+'='+str(details[k]))
     if type(details.get('fresh_bar_observed')) is bool:fields.append('fresh_bar='+str(details['fresh_bar_observed']).lower())
+    if type(details.get('full_day_attested')) is bool:fields.append('full_day_attested='+str(details['full_day_attested']).lower())
     return ' | '.join(fields)
 def main():
     p=argparse.ArgumentParser();p.add_argument('file',nargs='?',default='-');p.add_argument('--tail',type=int,default=60);p.add_argument('--stream',action='store_true',help='Print incoming lines immediately, e.g. from a live stdin pipe; does not tail a file.');p.add_argument('--timezone',default='Europe/Moscow');a=p.parse_args()

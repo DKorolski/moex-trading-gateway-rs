@@ -5,6 +5,7 @@ pub mod journal;
 pub mod m10;
 pub mod protocol;
 pub mod publication;
+mod recovery;
 pub mod service;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -32,6 +33,8 @@ pub enum Error {
     LogWrite,
     Stopped,
     Calendar,
+    InventoryChanged,
+    ProjectionChanged,
 }
 impl Error {
     pub fn retryable(self) -> bool {
@@ -46,6 +49,8 @@ impl Error {
                 | Self::SubscribeTimeout
                 | Self::Backpressure
                 | Self::RedisUnavailable
+                | Self::InventoryChanged
+                | Self::ProjectionChanged
         )
     }
 }

@@ -121,7 +121,7 @@ async fn real_redis_committed_append_reply_loss_is_exactly_once() {
     let proxy = Publisher::connect(&proxy_url, &prefix, i).await.unwrap();
     let record = super::tests::record();
     assert_eq!(
-        proxy.publish(&record).await.err(),
+        proxy.publish_confirmed(&record).await.err(),
         Some(Error::RedisUnavailable)
     );
     assert!(
@@ -130,10 +130,11 @@ async fn real_redis_committed_append_reply_loss_is_exactly_once() {
     );
     let recovered = Publisher::connect(&url, &prefix, i).await.unwrap();
     assert_eq!(recovered.checkpoint().await.unwrap().unwrap(), record);
-    assert_eq!(
-        recovered.publish(&record).await.unwrap(),
-        Published::ExactDuplicate
-    );
+    let before_readback = chrono::Utc::now().timestamp_millis();
+    let receipt = recovered.publish_confirmed(&record).await.unwrap();
+    assert_eq!(receipt.outcome, Published::ExactDuplicate);
+    assert!(receipt.confirmed_at_ms.unwrap() >= before_readback);
+    assert!(receipt.confirmed_at_ms.unwrap() >= record.candidate_at_ms);
     assert_eq!(recovered.checkpoint().await.unwrap().unwrap(), record);
     let mut conn = redis::Client::open(url.as_str())
         .unwrap()

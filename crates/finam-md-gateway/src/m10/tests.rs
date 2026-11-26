@@ -343,6 +343,303 @@ fn historical_plan_can_resume_when_fresh_schedule_omits_yesterday() {
         .check_current(&known_change, Utc::now().timestamp_millis())
         .is_err());
 }
+
+fn mixed_plan() -> Plan {
+    let mut s = snapshot(ShadowInstrument::Imoexf);
+    let mut v: Value = serde_json::from_str(&s.raw_body).unwrap();
+    v["sessions"] = json!([
+        {"type":"CLOSED","interval":{"start_time":text(base()),"end_time":text(base()+30000)}},
+        {"type":"OPENING_AUCTION","interval":{"start_time":text(base()+30000),"end_time":text(base()+60000)}},
+        {"type":"CLEARING","interval":{"start_time":text(base()+60000),"end_time":text(base()+600000)}},
+        {"type":"CORE_TRADING","interval":{"start_time":text(base()+600000),"end_time":text(base()+1200000)}}
+    ]);
+    rewrite(&mut s, v);
+    calendar::Calendar::admit(s, ShadowInstrument::Imoexf, Utc::now().timestamp_millis())
+        .unwrap()
+        .plan(calendar::day_start(base()).unwrap())
+        .unwrap()
+        .unwrap()
+}
+#[test]
+fn each_m1_requires_positive_calendar_intersection_for_rest_ws_and_eod() {
+    let p = mixed_plan();
+    let valid = slot(&p, 0, &[0]);
+    assert!(valid.bar.is_some());
+    for minute in [1, 5, 9] {
+        assert_eq!(
+            Slot::rest(
+                &p,
+                p.labels[0],
+                raw(&p, p.labels[0], &[minute]),
+                Utc::now().timestamp_millis()
+            )
+            .err(),
+            Some(Error::Calendar)
+        );
+    }
+    let mut rows = valid.m1.clone();
+    for r in &mut rows {
+        r.source = Origin::WsObserved;
+        r.connection_generation = 9;
+    }
+    let coverage = Coverage {
+        generation: 9,
+        from_ms: p.labels[0],
+        through_ms: p.close_ms(),
+        observed_at_ms: Utc::now().timestamp_millis(),
+    };
+    Slot::build(
+        &p,
+        p.labels[0],
+        rows,
+        Proof::Ws(coverage.clone()),
+        Utc::now().timestamp_millis(),
+    )
+    .unwrap();
+    // Valid against another calendar, so the only changed invariant is membership.
+    let broad = plan();
+    let mut bad = slot(&broad, 0, &[5]);
+    bad.plan_sha256 = p.fingerprint().unwrap();
+    assert_eq!(bad.validate(&p).err(), Some(Error::Calendar));
+    for r in &mut bad.m1 {
+        r.source = Origin::WsObserved;
+        r.connection_generation = 9;
+    }
+    bad.proof = Proof::Ws(coverage);
+    assert_eq!(bad.validate(&p).err(), Some(Error::Calendar));
+    let mut bad = slot(&broad, 0, &[5]);
+    bad.plan_sha256 = p.fingerprint().unwrap();
+    assert_eq!(
+        Eod::build(
+            p.clone(),
+            vec![bad, slot(&p, 1, &[0])],
+            Utc::now().timestamp_millis()
+        )
+        .err(),
+        Some(Error::Calendar)
+    );
+}
+#[test]
+fn same_m10_labels_do_not_hide_changed_allowed_minute_inventory() {
+    let p = mixed_plan();
+    let mut raw = p.calendar.clone();
+    let mut v: Value = serde_json::from_str(&raw.raw_body).unwrap();
+    v["sessions"][0]["interval"]["end_time"] = json!(text(base() + 60000));
+    v["sessions"][1]["interval"] =
+        json!({"start_time":text(base()+60000),"end_time":text(base()+120000)});
+    v["sessions"][2]["interval"]["start_time"] = json!(text(base() + 120000));
+    rewrite(&mut raw, v);
+    let current =
+        calendar::Calendar::admit(raw, p.instrument, Utc::now().timestamp_millis()).unwrap();
+    assert_eq!(current.days[&p.day_start_ms], p.labels);
+    assert_eq!(
+        p.check_current(&current, Utc::now().timestamp_millis())
+            .err(),
+        Some(Error::Calendar)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable local Redis, never operational Redis"]
+async fn m10_atomic_inventory_cas_prevents_contradictory_commit() {
+    let url = std::env::var("FINAM_MD_TEST_REDIS_URL").unwrap();
+    let i = ShadowInstrument::Imoexf;
+    let p = plan();
+    let prefix = format!("finam_md_v1:r1-cas-fixture-{}", std::process::id());
+    let db = Store::new(
+        Publisher::connect(&url, &prefix, i).await.unwrap(),
+        &prefix,
+        i,
+    );
+    db.append_session(&Session::Plan(p.clone())).await.unwrap();
+    let witness = db
+        .source
+        .inventory(p.labels[0], p.labels[0] + 600000)
+        .await
+        .unwrap();
+    let empty = slot(&p, 0, &[]);
+    let correct = slot(&p, 0, &[1]);
+    // A second actual Redis connection publishes AFTER the checked inventory.
+    let writer = Publisher::connect(&url, &prefix, i).await.unwrap();
+    writer.publish(&correct.m1[0]).await.unwrap();
+    assert_eq!(
+        db.commit_slot(&empty, &p, witness).await.err(),
+        Some(Error::InventoryChanged)
+    );
+    assert!(db.slot_tail().await.unwrap().is_none());
+    assert_eq!(db.next_index(&p).await.unwrap(), 0);
+    assert_eq!(
+        db.append_slot(&empty, &p).await.err(),
+        Some(Error::CanonicalIntegrity)
+    );
+    assert_eq!(
+        db.append_slot(&correct, &p).await.unwrap(),
+        Published::Appended
+    );
+    assert_eq!(
+        db.append_slot(&correct, &p).await.unwrap(),
+        Published::ExactDuplicate
+    );
+    assert!(db.day_slots(&p).await.is_err());
+    println!("R1_INVENTORY_CAS_PASS two_connections=true changed_inventory_no_append=true unchanged_sparse=true duplicate=true finam=false");
+}
+#[tokio::test]
+#[ignore = "requires a disposable local Redis, never operational Redis"]
+async fn m10_reopen_checks_interior_and_checkpoint_before_extension() {
+    let url = std::env::var("FINAM_MD_TEST_REDIS_URL").unwrap();
+    let i = ShadowInstrument::Imoexf;
+    let mut s = snapshot(i);
+    let mut v: Value = serde_json::from_str(&s.raw_body).unwrap();
+    v["sessions"][0]["interval"]["end_time"] = json!(text(base() + 2400000));
+    rewrite(&mut s, v);
+    let p = calendar::Calendar::admit(s, i, Utc::now().timestamp_millis())
+        .unwrap()
+        .plan(calendar::day_start(base()).unwrap())
+        .unwrap()
+        .unwrap();
+    for case in 0..3 {
+        let prefix = format!(
+            "finam_md_v1:r1-prefix-fixture-{}-{case}",
+            std::process::id()
+        );
+        let db = Store::new(
+            Publisher::connect(&url, &prefix, i).await.unwrap(),
+            &prefix,
+            i,
+        );
+        db.append_session(&Session::Plan(p.clone())).await.unwrap();
+        let mut slots = Vec::new();
+        for n in 0..3 {
+            let s = slot(&p, n, &[0]);
+            db.append_slot(&s, &p).await.unwrap();
+            slots.push(s);
+        }
+        drop(db);
+        let mut c = redis::Client::open(url.as_str())
+            .unwrap()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap();
+        let key = format!("{prefix}:imoexf:m10");
+        if case == 0 {
+            let _: usize = redis::cmd("XDEL")
+                .arg(&key)
+                .arg(format!("{}-0", p.labels[1]))
+                .query_async(&mut c)
+                .await
+                .unwrap();
+        } else if case == 1 {
+            let mut changed = slots[1].clone();
+            changed.checked_at = Utc::now();
+            changed.checked_at_ms = changed.checked_at.timestamp_millis();
+            changed.validate(&p).unwrap();
+            let _: usize = redis::cmd("XDEL")
+                .arg(&key)
+                .arg(format!("{}-0", p.labels[1]))
+                .query_async(&mut c)
+                .await
+                .unwrap();
+            // Redis Streams cannot reinsert the interior ID. Rebuild only the disposable
+            // test key, preserving an intact tail and all value hashes.
+            let _: usize = redis::cmd("DEL")
+                .arg(&key)
+                .query_async(&mut c)
+                .await
+                .unwrap();
+            for (n, s) in slots.iter().enumerate() {
+                let s = if n == 1 { &changed } else { s };
+                let _: String = redis::cmd("XADD")
+                    .arg(&key)
+                    .arg(format!("{}-0", s.open_ms))
+                    .arg("values_sha256")
+                    .arg(s.fingerprint().unwrap())
+                    .arg("payload")
+                    .arg(serde_json::to_string(s).unwrap())
+                    .query_async(&mut c)
+                    .await
+                    .unwrap();
+            }
+        } else {
+            let _: usize = redis::cmd("DEL")
+                .arg(&key)
+                .query_async(&mut c)
+                .await
+                .unwrap();
+        }
+        let reopened = Store::new(
+            Publisher::connect(&url, &prefix, i).await.unwrap(),
+            &prefix,
+            i,
+        );
+        assert_eq!(
+            reopened.next_index(&p).await.err(),
+            Some(Error::CanonicalIntegrity)
+        );
+        assert_eq!(
+            reopened.append_slot(&slot(&p, 3, &[0]), &p).await.err(),
+            Some(Error::CanonicalIntegrity)
+        );
+        let rows: redis::streams::StreamRangeReply = redis::cmd("XRANGE")
+            .arg(&key)
+            .arg(format!("{}-0", p.labels[3]))
+            .arg(format!("{}-0", p.labels[3]))
+            .query_async(&mut c)
+            .await
+            .unwrap();
+        assert!(rows.ids.is_empty(), "invalid prefix was extended");
+    }
+    println!("R1_PREFIX_PASS missing_interior=true changed_metadata=true missing_entire_prefix=true no_extension=true finam=false");
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable local Redis, never operational Redis"]
+async fn m10_script_write_failure_never_exposes_uncheckpointed_slot() {
+    let url = std::env::var("FINAM_MD_TEST_REDIS_URL").unwrap();
+    let i = ShadowInstrument::Imoexf;
+    let p = plan();
+    let prefix = format!("finam_md_v1:r1-acl-fixture-{}", std::process::id());
+    let good = Store::new(
+        Publisher::connect(&url, &prefix, i).await.unwrap(),
+        &prefix,
+        i,
+    );
+    good.append_session(&Session::Plan(p.clone()))
+        .await
+        .unwrap();
+    let user = format!("r1-acl-fixture-{}", std::process::id());
+    let mut c = good.source.connection();
+    let _: String = redis::cmd("ACL")
+        .arg("SETUSER")
+        .arg(&user)
+        .arg("on")
+        .arg(">fixture-only-password")
+        .arg("resetkeys")
+        .arg(format!("~{prefix}:*"))
+        .arg("+@all")
+        .arg("-xadd")
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    let mut scoped = reqwest::Url::parse(&url).unwrap();
+    scoped.set_username(&user).unwrap();
+    scoped.set_password(Some("fixture-only-password")).unwrap();
+    let denied = Store::new(
+        Publisher::connect(scoped.as_str(), &prefix, i)
+            .await
+            .unwrap(),
+        &prefix,
+        i,
+    );
+    assert!(denied.append_slot(&slot(&p, 0, &[1]), &p).await.is_err());
+    assert!(good.slot_tail().await.unwrap().is_none());
+    // Lua has isolation, not rollback of earlier successful writes. A checkpoint
+    // intent without its final XADD must HOLD, never look like a fresh empty plan.
+    assert_eq!(
+        good.next_index(&p).await.err(),
+        Some(Error::CanonicalIntegrity)
+    );
+    println!("R1_WRITE_FAILURE_PASS append_denied=true no_visible_m10=true checkpoint_incomplete_hold=true finam=false");
+}
 #[tokio::test]
 #[ignore = "requires a disposable local Redis, never operational Redis"]
 async fn m10_redis_restore_prefix_terminal_and_eod_cross_validation() {

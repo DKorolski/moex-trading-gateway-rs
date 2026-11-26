@@ -18,6 +18,7 @@ pub(crate) struct Calendar {
     snapshot: PrimaryScheduleSnapshotV1,
     instrument: ShadowInstrument,
     admitted: i64,
+    windows: Vec<(i64, i64, u8)>,
 }
 pub(crate) fn day_start(ms: i64) -> Result<i64> {
     if ms < 86400000 || DateTime::<Utc>::from_timestamp_millis(ms).is_none() {
@@ -152,6 +153,7 @@ impl Calendar {
             snapshot,
             instrument: i,
             admitted: now,
+            windows: normalized,
         })
     }
     pub fn fresh(&self, now: i64) -> Result<()> {
@@ -159,6 +161,13 @@ impl Calendar {
             return Err(Error::Calendar);
         }
         Ok(())
+    }
+    pub fn permits_m1(&self, open: i64, close: i64) -> bool {
+        close == open + 60000
+            && self
+                .windows
+                .iter()
+                .any(|&(a, b, kind)| kind != 0 && a < close && b > open)
     }
     pub fn plan(&self, day: i64) -> Result<Option<Plan>> {
         Ok(self.days.get(&day).map(|labels| Plan {
@@ -173,12 +182,24 @@ impl Calendar {
 }
 impl Plan {
     pub fn check_current(&self, current: &Calendar, now: i64) -> Result<()> {
-        self.validate()?;
+        let original = self.admitted_calendar()?;
         if self.admitted_at_ms > now {
             return Err(Error::Clock);
         }
         match current.days.get(&self.day_start_ms) {
-            Some(labels) if labels == &self.labels => Ok(()),
+            Some(labels) if labels == &self.labels => {
+                for label in labels {
+                    for minute in 0..10 {
+                        let open = label + minute * 60000;
+                        if original.permits_m1(open, open + 60000)
+                            != current.permits_m1(open, open + 60000)
+                        {
+                            return Err(Error::Calendar);
+                        }
+                    }
+                }
+                Ok(())
+            }
             Some(_) => Err(Error::Calendar),
             None if self.close_ms() <= day_start(now)? => Ok(()),
             None => Err(Error::Calendar),
@@ -193,6 +214,9 @@ impl Plan {
         self.labels.last().copied().unwrap_or(0) + 600000
     }
     pub fn validate(&self) -> Result<()> {
+        self.admitted_calendar().map(|_| ())
+    }
+    pub fn admitted_calendar(&self) -> Result<Calendar> {
         if self.schema != "finam.md.session-plan.v1"
             || day_start(self.day_start_ms)? != self.day_start_ms
         {
@@ -202,6 +226,6 @@ impl Plan {
         if c.days.get(&self.day_start_ms) != Some(&self.labels) {
             return Err(Error::Calendar);
         }
-        Ok(())
+        Ok(c)
     }
 }

@@ -232,7 +232,7 @@ async fn worker_feed(
 ) -> Result<()> {
     j.emit(Event::Start, 0, Details::default())?;
     let mut generation = 0u64;
-    let mut fault_since: Option<Instant> = None;
+    let recovery = crate::recovery::Recovery::default();
     let mut attempts = 0u32;
     loop {
         if *rx.borrow() {
@@ -247,14 +247,13 @@ async fn worker_feed(
             j.clone(),
             generation,
             progress.clone(),
-            (rx.clone(), coverage.clone()),
+            (rx.clone(), coverage.clone(), recovery.clone()),
         );
         let result = work.await;
         if *rx.borrow() {
             break;
         }
         if progress.load(Ordering::SeqCst) {
-            fault_since = None;
             attempts = 0;
         }
         match result {
@@ -266,10 +265,7 @@ async fn worker_feed(
                 return Err(e);
             }
             Err(e) => {
-                let began = *fault_since.get_or_insert_with(Instant::now);
-                if began.elapsed() >= Duration::from_secs(600) {
-                    return Err(Error::RecoveryExhausted);
-                }
+                recovery.failed()?;
                 j.emit(
                     Event::TransportLost,
                     generation,
@@ -281,11 +277,9 @@ async fn worker_feed(
                 let base = [1000u64, 2000, 4000, 8000, 16000, 30000][(attempts as usize).min(5)];
                 attempts = attempts.saturating_add(1);
                 let jitter = (std::process::id() as u64 + generation * 17) % 401;
-                let delay = (base * (800 + jitter) / 1000).min(
-                    Duration::from_secs(600)
-                        .saturating_sub(began.elapsed())
-                        .as_millis() as u64,
-                );
+                let delay = recovery
+                    .cap(Duration::from_millis(base * (800 + jitter) / 1000))
+                    .as_millis() as u64;
                 j.emit(
                     Event::Backoff,
                     generation,
@@ -327,6 +321,7 @@ async fn pump(
     j: Arc<Journal>,
     gen: u64,
     tx: mpsc::Sender<Batch>,
+    sent: Arc<AtomicBool>,
 ) -> Result<()> {
     let mut p = Protocol::new(i);
     let began = Instant::now();
@@ -345,7 +340,7 @@ async fn pump(
           let message=message.ok_or(Error::Closed)?.map_err(|_|Error::Read)?;let now=Utc::now();last_rx=now.timestamp_millis();
           match message {
            Message::Text(text)=>match p.receive(&text,now)?{
-            Observed::Handshake=>{j.emit(Event::Handshake,gen,Details::default())?;if now.timestamp_millis()>=grant.expires_at_ms-1000{return Err(Error::AuthUnavailable)}let request=broker_finam::build_ws_subscribe_bars_request(i.venue_symbol(),"TIME_FRAME_M1",&grant.token);tokio::time::timeout(Duration::from_secs(2),ws.send(Message::Text(request.to_string()))).await.map_err(|_|Error::Send)?.map_err(|_|Error::Send)?;p.sent()?;j.emit(Event::SubscribeSent,gen,Details::default())?;},
+            Observed::Handshake=>{j.emit(Event::Handshake,gen,Details::default())?;if now.timestamp_millis()>=grant.expires_at_ms-1000{return Err(Error::AuthUnavailable)}let request=broker_finam::build_ws_subscribe_bars_request(i.venue_symbol(),"TIME_FRAME_M1",&grant.token);tokio::time::timeout(Duration::from_secs(2),ws.send(Message::Text(request.to_string()))).await.map_err(|_|Error::Send)?.map_err(|_|Error::Send)?;p.sent()?;sent.store(true,Ordering::SeqCst);j.emit(Event::SubscribeSent,gen,Details::default())?;},
             Observed::Closed=>return Err(Error::Closed),Observed::Ignored=>{},
             Observed::Bars{bound_now,rows,snapshot_rows}=>{
              if bound_now{j.emit(Event::BarsSubscriptionBound,gen,Details::default())?;}
@@ -403,9 +398,10 @@ async fn iteration(
     signals: (
         watch::Receiver<bool>,
         watch::Sender<Option<crate::m10::Coverage>>,
+        crate::recovery::Recovery,
     ),
 ) -> Result<()> {
-    let (mut stop, coverage) = signals;
+    let (mut stop, coverage, recovery) = signals;
     struct ClearCoverage(watch::Sender<Option<crate::m10::Coverage>>);
     impl Drop for ClearCoverage {
         fn drop(&mut self) {
@@ -444,10 +440,11 @@ async fn iteration(
     let (publisher, previous, socket, grant) = tokio::select! {
         biased;
         _=wait_stop(&mut stop)=>return Ok(()),
-        result=setup=>result?,
+        result=recovery.limit(setup)=>result?,
     };
     let (tx, mut frames) = mpsc::channel(1024);
-    let mut handle = tokio::spawn(pump(socket, grant, i, j.clone(), gen, tx));
+    let sent = Arc::new(AtomicBool::new(false));
+    let mut handle = tokio::spawn(pump(socket, grant, i, j.clone(), gen, tx, sent.clone()));
     // Abort-on-drop covers STOP/cancellation even during a REST request.
     struct Abort(tokio::task::AbortHandle);
     impl Drop for Abort {
@@ -466,13 +463,28 @@ async fn iteration(
                 i,
                 &j,
                 gen,
-                (&progress, previous.as_ref().map(|r| r.open_ms)),
+                (&progress, previous.as_ref().map(|r| r.open_ms), &recovery),
             );
             tokio::pin!(synced);
-            tokio::select! {r=&mut handle=>{joined=true;return r.map_err(|_|Error::Closed)?},r=&mut synced=>r?}
+            tokio::select! {r=&mut handle=>{joined=true;return r.map_err(|_|Error::Closed)?},r=recovery.limit(&mut synced)=>r?}
+            let subscribed = async {
+                while !sent.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok(())
+            };
+            tokio::select! {r=&mut handle=>{joined=true;return r.map_err(|_|Error::Closed)?},r=recovery.limit(subscribed)=>r?}
+            let observing_since = Some(Instant::now());
+            j.emit(
+                Event::TransportObserving,
+                gen,
+                Details {
+                    fresh_bar_observed: Some(false),
+                    ..Default::default()
+                },
+            )?;
             let mut pending: BTreeMap<i64, (Bar, i64)> = BTreeMap::new();
             let mut ready = false;
-            let mut ready_since = None;
             let mut bound = false;
             let mut bound_from = None;
             let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -491,11 +503,11 @@ async fn iteration(
                    let source=if bar.source_kind==broker_core::MarketDataSourceKind::LiveStream{Origin::WsObserved}else{Origin::RestRecovery};
                    // A forming row was received earlier; finalization time is separate from
                    // its original network receipt, never retimed to pretend Live delivery.
-                   let record=Record::from_bar(&bar,i,source,received,now,gen)?;publish(&publisher,&record,&j,gen,&progress).await?;
+                   let record=Record::from_bar(&bar,i,source,received,now,gen)?;publish(&publisher,&record,&j,gen,&progress,&recovery).await?;
                   }
                   if let Some(from_ms)=bound_from {coverage.send_replace(Some(crate::m10::Coverage{generation:gen,from_ms,through_ms:(now-1000).div_euclid(60000)*60000,observed_at_ms:Utc::now().timestamp_millis()}));}
-                  if bound&&!ready&&pending.iter().all(|(k,_)|k.saturating_add(61000)>now){let cp=publisher.checkpoint().await?;j.emit(Event::Ready,gen,Details{cursor_open_ms:cp.as_ref().map(|r|r.open_ms),fresh_bar_observed:Some(fresh_ws_record(cp.as_ref(),now)),..Default::default()})?;ready=true;ready_since=Some(Instant::now());}
-                  if stable_connection(ready_since,Instant::now()){progress.store(true,Ordering::SeqCst);}
+                  if bound&&!ready&&pending.iter().all(|(k,_)|k.saturating_add(61000)>now){let cp=publisher.checkpoint().await?;j.emit(Event::Ready,gen,Details{cursor_open_ms:cp.as_ref().map(|r|r.open_ms),fresh_bar_observed:Some(fresh_ws_record(cp.as_ref(),now)),..Default::default()})?;ready=true;}
+                  if stable_connection(observing_since,Instant::now()){progress.store(true,Ordering::SeqCst);recovery.progressed();}
                  },
                 }
             }
@@ -537,10 +549,13 @@ async fn publish(
     j: &Journal,
     gen: u64,
     progress: &AtomicBool,
+    recovery: &crate::recovery::Recovery,
 ) -> Result<()> {
-    let event = match p.publish(r).await? {
+    let receipt = p.publish_confirmed(r).await?;
+    let event = match receipt.outcome {
         Published::Appended => {
             progress.store(true, Ordering::SeqCst);
+            recovery.progressed();
             if r.source == Origin::WsObserved && r.received_at_ms > r.close_ms + 1000 {
                 j.emit(
                     Event::LateBarObserved,
@@ -565,6 +580,7 @@ async fn publish(
             last_open_ms: Some(r.open_ms),
             received_at_ms: Some(r.received_at_ms),
             finalized_at_ms: Some(r.finalized_at_ms),
+            confirmed_at_ms: receipt.confirmed_at_ms,
             ..Default::default()
         },
     )
@@ -576,9 +592,9 @@ async fn resync(
     i: ShadowInstrument,
     j: &Journal,
     gen: u64,
-    frontier: (&AtomicBool, Option<i64>),
+    frontier: (&AtomicBool, Option<i64>, &crate::recovery::Recovery),
 ) -> Result<()> {
-    let (progress, previous) = frontier;
+    let (progress, previous, recovery) = frontier;
     let cut = (Utc::now().timestamp_millis() - 1000).div_euclid(60000) * 60000;
     let mut start = previous
         .map_or(cut - i64::from(c.bootstrap_minutes) * 60000, |v| v - 120000)
@@ -621,7 +637,7 @@ async fn resync(
                 received.timestamp_millis(),
                 gen,
             )?;
-            publish(p, &r, j, gen, progress).await?;
+            publish(p, &r, j, gen, progress, recovery).await?;
         }
         start = end;
     }
@@ -713,6 +729,7 @@ mod tests {
                 journal.clone(),
                 generation,
                 tx,
+                Arc::new(AtomicBool::new(false)),
             ));
             let batch = tokio::time::timeout(Duration::from_secs(2), rx.recv())
                 .await
@@ -767,7 +784,8 @@ mod tests {
                 ShadowInstrument::Imoexf,
                 j,
                 1,
-                tx
+                tx,
+                Arc::new(AtomicBool::new(false))
             )
             .await
             .err(),

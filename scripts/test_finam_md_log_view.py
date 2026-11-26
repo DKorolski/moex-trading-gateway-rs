@@ -15,4 +15,9 @@ class LogView(unittest.TestCase):
     def test_eod_accounting_is_not_a_fake_bar(self):
         v=dict(schema='finam.md.lifecycle.v1',event='EOD_ACCOUNTED',instrument='imoexf',at_ms=1795680000000,connection_generation=0,timeframe_seconds=600,details=dict(rows=3,empty_slots=1))
         line=render(v,ZoneInfo('Europe/Moscow'));self.assertIn('tf=600',line);self.assertIn('empty_slots=1',line);self.assertIn('EOD_ACCOUNTED',line)
+    def test_r1_confirmation_and_plan_only_scope_are_visible(self):
+        v=dict(schema='finam.md.lifecycle.v1',event='EOD_ACCOUNTED',instrument='imoexf',at_ms=1795680000000,connection_generation=0,timeframe_seconds=600,details=dict(confirmed_at_ms=1795680000000,full_day_attested=False))
+        line=render(v,ZoneInfo('Europe/Moscow'));self.assertIn('confirmed_at_ms=',line);self.assertIn('full_day_attested=false',line)
+        v['event']='TRANSPORT_OBSERVING';v['details']=dict(fresh_bar_observed=False)
+        line=render(v,ZoneInfo('Europe/Moscow'));self.assertIn('TRANSPORT_OBSERVING',line);self.assertNotIn('READY',line)
 if __name__=='__main__':unittest.main()

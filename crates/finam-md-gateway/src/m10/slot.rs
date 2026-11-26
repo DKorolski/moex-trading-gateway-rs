@@ -77,7 +77,7 @@ impl Slot {
             return Err(Error::Clock);
         }
         let mut value = Self {
-            schema: "finam.md.m10-slot.v1".into(),
+            schema: "finam.md.m10-slot.v2".into(),
             instrument: plan.instrument,
             day_start_ms: plan.day_start_ms,
             plan_sha256: plan.fingerprint()?,
@@ -175,8 +175,8 @@ impl Slot {
         ))
     }
     pub fn validate(&self, plan: &Plan) -> Result<()> {
-        plan.validate()?;
-        if self.schema != "finam.md.m10-slot.v1"
+        let calendar = plan.admitted_calendar()?;
+        if self.schema != "finam.md.m10-slot.v2"
             || self.instrument != plan.instrument
             || self.day_start_ms != plan.day_start_ms
             || self.plan_sha256 != plan.fingerprint()?
@@ -190,7 +190,10 @@ impl Slot {
         }
         for r in &self.m1 {
             r.validate(self.instrument)?;
-            if r.published_at_ms > self.checked_at_ms
+            if !calendar.permits_m1(r.open_ms, r.close_ms) {
+                return Err(Error::Calendar);
+            }
+            if r.candidate_at_ms > self.checked_at_ms
                 || r.open_ms < self.open_ms
                 || r.open_ms >= self.close_ms
             {

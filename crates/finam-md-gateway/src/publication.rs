@@ -20,8 +20,16 @@ pub struct Record {
     pub source: Origin,
     pub received_at_ms: i64,
     pub finalized_at_ms: i64,
-    pub published_at_ms: i64,
+    pub candidate_at_ms: i64,
     pub connection_generation: u64,
+}
+/// Exact retained bytes, not only a values hash. No Deserialize/minting from config.
+#[derive(Clone)]
+pub(crate) struct Inventory {
+    pub start: i64,
+    pub end: i64,
+    pub rows: Vec<Record>,
+    pub tokens: Vec<(String, String, String)>,
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -48,7 +56,7 @@ impl Record {
         }
         let value = |x: rust_decimal::Decimal| x.normalize().to_string();
         Ok(Self {
-            schema: "finam.md.closed-m1.v1".into(),
+            schema: "finam.md.closed-m1.v2".into(),
             instrument: i,
             open_ms: b.open_ts.timestamp_millis(),
             close_ms: b.close_ts.timestamp_millis(),
@@ -60,7 +68,7 @@ impl Record {
             source,
             received_at_ms: received,
             finalized_at_ms: finalized,
-            published_at_ms: chrono::Utc::now().timestamp_millis(),
+            candidate_at_ms: chrono::Utc::now().timestamp_millis(),
             connection_generation: generation,
         })
     }
@@ -83,14 +91,14 @@ impl Record {
         format!("{}-0", self.open_ms)
     }
     pub(crate) fn validate(&self, i: ShadowInstrument) -> Result<()> {
-        if self.schema != "finam.md.closed-m1.v1"
+        if self.schema != "finam.md.closed-m1.v2"
             || self.instrument != i
             || self.open_ms < 60000
             || self.open_ms % 60000 != 0
             || self.close_ms != self.open_ms.checked_add(60000).ok_or(Error::Range)?
             || self.close_ms > self.finalized_at_ms.saturating_sub(1000)
             || self.finalized_at_ms < self.received_at_ms
-            || self.published_at_ms < self.finalized_at_ms
+            || self.candidate_at_ms < self.finalized_at_ms
         {
             return Err(Error::CanonicalIntegrity);
         }
@@ -131,6 +139,10 @@ pub enum Published {
     Appended,
     ExactDuplicate,
     RevisionObserved,
+}
+pub struct PublishReceipt {
+    pub outcome: Published,
+    pub confirmed_at_ms: Option<i64>,
 }
 #[derive(Clone)]
 pub struct Publisher {
@@ -212,6 +224,55 @@ impl Publisher {
     pub(crate) fn connection(&self) -> redis::aio::ConnectionManager {
         self.conn.clone()
     }
+    pub(crate) fn stream_key(&self) -> &str {
+        &self.stream
+    }
+    pub(crate) async fn inventory(&self, start: i64, end: i64) -> Result<Inventory> {
+        if start % 60000 != 0 || end - start != 600000 {
+            return Err(Error::Range);
+        }
+        let mut c = self.conn.clone();
+        let raw: redis::streams::StreamRangeReply = tokio::time::timeout(
+            Duration::from_secs(3),
+            redis::cmd("XRANGE")
+                .arg(&self.stream)
+                .arg(format!("{start}-0"))
+                .arg(format!("{}-0", end - 1))
+                .arg("COUNT")
+                .arg(11)
+                .query_async(&mut c),
+        )
+        .await
+        .map_err(|_| Error::RedisUnavailable)?
+        .map_err(|_| Error::RedisUnavailable)?;
+        if raw.ids.len() > 10 {
+            return Err(Error::CanonicalIntegrity);
+        }
+        let rows = raw
+            .ids
+            .iter()
+            .map(|r| self.decode_row(r))
+            .collect::<Result<Vec<_>>>()?;
+        let tokens = raw
+            .ids
+            .iter()
+            .map(|r| {
+                let get = |k: &str| {
+                    redis::from_redis_value::<String>(
+                        r.map.get(k).ok_or(Error::CanonicalIntegrity)?,
+                    )
+                    .map_err(|_| Error::CanonicalIntegrity)
+                };
+                Ok((r.id.clone(), get("values_sha256")?, get("payload")?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Inventory {
+            start,
+            end,
+            rows,
+            tokens,
+        })
+    }
     pub(crate) async fn range(&self, start: i64, end: i64) -> Result<Vec<Record>> {
         if end - start != 600000 {
             return Err(Error::Range);
@@ -252,6 +313,9 @@ impl Publisher {
         self.read("+", "-", true).await
     }
     pub async fn publish(&self, record: &Record) -> Result<Published> {
+        self.publish_confirmed(record).await.map(|r| r.outcome)
+    }
+    pub async fn publish_confirmed(&self, record: &Record) -> Result<PublishReceipt> {
         record.validate(self.instrument)?;
         let h = record.values_hash()?;
         let payload = serde_json::to_string(record).map_err(|_| Error::CanonicalIntegrity)?;
@@ -271,7 +335,12 @@ impl Publisher {
         let result = match r.first().map(String::as_str) {
             Some("APPENDED") => Published::Appended,
             Some("DUPLICATE") => Published::ExactDuplicate,
-            Some("REVISION") => return Ok(Published::RevisionObserved),
+            Some("REVISION") => {
+                return Ok(PublishReceipt {
+                    outcome: Published::RevisionObserved,
+                    confirmed_at_ms: None,
+                })
+            }
             _ => return Err(Error::CanonicalIntegrity),
         };
         let got = self
@@ -281,7 +350,14 @@ impl Publisher {
         if got.values_hash()? != h {
             return Err(Error::CanonicalIntegrity);
         }
-        Ok(result)
+        let confirmed = chrono::Utc::now().timestamp_millis();
+        if confirmed < got.candidate_at_ms {
+            return Err(Error::Clock);
+        }
+        Ok(PublishReceipt {
+            outcome: result,
+            confirmed_at_ms: Some(confirmed),
+        })
     }
 }
 #[cfg(test)]

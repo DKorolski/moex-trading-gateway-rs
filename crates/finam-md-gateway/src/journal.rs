@@ -39,9 +39,15 @@ pub enum Event {
     EodAccounted,
     M10Recovering,
     LateBarObserved,
+    EodInventoryConflict,
+    TransportObserving,
 }
 #[derive(Default, Serialize)]
 pub struct Details {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_day_attested: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmed_at_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeframe_seconds: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]

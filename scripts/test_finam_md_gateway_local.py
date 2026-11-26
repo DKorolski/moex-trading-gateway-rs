@@ -23,6 +23,11 @@ GATES = [
     "m10_redis_restore_prefix_terminal_and_eod_cross_validation",
     "actual_gateway_m10_session_restart_and_eod",
     "m10_calendar_hold_does_not_stop_m1_reconnect",
+    "m10_atomic_inventory_cas_prevents_contradictory_commit",
+    "m10_reopen_checks_interior_and_checkpoint_before_extension",
+    "m10_http_barrier_detects_m1_arriving_during_rest",
+    "refreshed_inventory_after_eod_is_explicit_conflict_without_rewrite",
+    "m10_script_write_failure_never_exposes_uncheckpointed_slot",
 ]
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
