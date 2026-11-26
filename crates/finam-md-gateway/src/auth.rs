@@ -5,7 +5,10 @@ use broker_finam::{
 };
 use chrono::{DateTime, Utc};
 use std::{
-    sync::Arc,
+    sync::{
+        atomic::{AtomicI64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
@@ -28,6 +31,7 @@ pub struct Auth {
     secret: SecretToken,
     account: String,
     state: Mutex<State>,
+    validated_until: AtomicI64,
 }
 pub fn classify(e: FinamError) -> Error {
     match e.kind() {
@@ -53,6 +57,7 @@ impl Auth {
                 generation: 0,
                 last_expiry: None,
             }),
+            validated_until: AtomicI64::new(0),
         }))
     }
     pub async fn grant(&self) -> Result<Grant> {
@@ -67,7 +72,12 @@ impl Auth {
         })
         .await
     }
-    async fn get_with<F, Fut>(&self, issue: F) -> Result<Grant>
+    /// Established DATA may not outlive the last verified provider expiry if
+    /// renewal is unavailable. Atomic read never blocks publication on HTTP.
+    pub(crate) fn authorization_alive(&self, now_ms: i64) -> bool {
+        now_ms < self.validated_until.load(Ordering::SeqCst)
+    }
+    pub(crate) async fn get_with<F, Fut>(&self, issue: F) -> Result<Grant>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<(AccessToken, TokenDetailsResponse)>>,
@@ -81,6 +91,7 @@ impl Auth {
         }
         if now < s.last_wall {
             s.held = true;
+            self.validated_until.store(0, Ordering::SeqCst);
             return Err(Error::Clock);
         }
         s.last_wall = now;
@@ -102,26 +113,34 @@ impl Auth {
             Ok(v) => v,
             Err(e) => {
                 s.held = !e.retryable();
+                if s.held {
+                    self.validated_until.store(0, Ordering::SeqCst);
+                }
                 return Err(e);
             }
         };
         let end = Utc::now().timestamp_millis();
         if end < now {
             s.held = true;
+            self.validated_until.store(0, Ordering::SeqCst);
             return Err(Error::Clock);
         }
         let g = match validate(token, &d, &self.account, end, Instant::now(), generation) {
             Ok(g) => g,
             Err(e) => {
                 s.held = true;
+                self.validated_until.store(0, Ordering::SeqCst);
                 return Err(e);
             }
         };
         if s.last_expiry.is_some_and(|old| g.expires_at_ms <= old) {
             s.held = true;
+            self.validated_until.store(0, Ordering::SeqCst);
             return Err(Error::AuthLifetime);
         }
         s.last_expiry = Some(g.expires_at_ms);
+        self.validated_until
+            .store(g.expires_at_ms, Ordering::SeqCst);
         s.grant = Some(g.clone());
         s.last_wall = end;
         s.held = false;
@@ -173,6 +192,44 @@ pub(crate) fn fixture_grant() -> Grant {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn unavailable_refresh_never_extends_verified_session_expiry() {
+        let a = Auth::new(SecretToken::new("fixture-only"), "selected".into()).unwrap();
+        let g = a
+            .get_with(|| async {
+                Ok((
+                    AccessToken::new("fixture-access"),
+                    details(Utc::now().timestamp_millis() + 900000),
+                ))
+            })
+            .await
+            .unwrap();
+        assert!(a.authorization_alive(g.expires_at_ms - 1));
+        assert!(!a.authorization_alive(g.expires_at_ms));
+        a.state.lock().await.grant.as_mut().unwrap().renew_at = Instant::now();
+        assert_eq!(
+            a.get_with(|| async { Err(Error::AuthUnavailable) })
+                .await
+                .err(),
+            Some(Error::AuthUnavailable)
+        );
+        assert!(a.authorization_alive(g.expires_at_ms - 1));
+        assert!(!a.authorization_alive(g.expires_at_ms));
+        let renewed = a
+            .get_with(|| async {
+                Ok((
+                    AccessToken::new("fixture-renewed"),
+                    details(Utc::now().timestamp_millis() + 1800000),
+                ))
+            })
+            .await
+            .unwrap();
+        assert!(a.authorization_alive(g.expires_at_ms + 1));
+        assert!(!a.authorization_alive(renewed.expires_at_ms));
+        a.state.lock().await.grant.as_mut().unwrap().renew_at = Instant::now();
+        let _ = a.get_with(|| async { Err(Error::AuthBinding) }).await;
+        assert!(!a.authorization_alive(Utc::now().timestamp_millis()));
+    }
     #[tokio::test]
     async fn cancelled_issuance_discards_cache_then_requires_new_verified_grant() {
         let a = Auth::new(SecretToken::new("fixture-only"), "selected".into()).unwrap();

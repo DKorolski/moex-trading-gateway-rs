@@ -4,14 +4,17 @@ import argparse,json,sys
 from collections import deque
 from datetime import datetime
 from zoneinfo import ZoneInfo
-EVENTS=set('START REDIS_CONNECTED CHECKPOINT_LOADED AUTH_READY WS_CONNECTING WS_CONNECTED HANDSHAKE SUBSCRIBE_SENT BARS_SUBSCRIPTION_BOUND BARS_RECEIVED RESYNC_STARTED RESYNC_COMPLETED READY BAR_PUBLISHED DUPLICATE_SUPPRESSED REVISION_OBSERVED TRANSPORT_LOST BACKOFF HEARTBEAT STOPPED SECURITY_HOLD'.split())
+EVENTS=set('START REDIS_CONNECTED CHECKPOINT_LOADED AUTH_READY WS_CONNECTING WS_CONNECTED HANDSHAKE SUBSCRIBE_SENT BARS_SUBSCRIPTION_BOUND BARS_RECEIVED RESYNC_STARTED RESYNC_COMPLETED READY BAR_PUBLISHED DUPLICATE_SUPPRESSED REVISION_OBSERVED TRANSPORT_LOST BACKOFF HEARTBEAT STOPPED SECURITY_HOLD SOURCE_HOLD'.split())
 REASONS=set('CONFIG INPUT_FILE CLOCK AUTH_UNAVAILABLE AUTH_BINDING AUTH_LIFETIME CONNECT READ SEND CLOSED HEARTBEAT SUBSCRIBE_TIMEOUT PROTOCOL BACKPRESSURE REDIS_UNAVAILABLE CANONICAL_INTEGRITY NUMERIC RANGE RECOVERY_EXHAUSTED LOG_WRITE STOPPED'.split())
 def render(v,tz):
     if v.get('schema')!='finam.md.lifecycle.v1' or v.get('event') not in EVENTS or v.get('instrument') not in ('imoexf','usdrubf','riz6'):return None
     at=v.get('at_ms');generation=v.get('connection_generation')
     if type(at) is not int or type(generation) is not int:return None
     stamp=datetime.fromtimestamp(at/1000,tz).strftime('%d.%m %H:%M:%S.%f')[:-3]
-    fields=[stamp,v['instrument'].upper(),'gen='+str(generation),v['event']]
+    fields=[stamp,v['instrument'].upper()]
+    for k in ('pid','sequence'):
+        if type(v.get(k)) is int:fields.append(k+'='+str(v[k]))
+    fields.extend(['gen='+str(generation),v['event']])
     details=v.get('details',{})
     if not isinstance(details,dict):return None
     if details.get('reason') in REASONS:fields.append('reason='+details['reason'])

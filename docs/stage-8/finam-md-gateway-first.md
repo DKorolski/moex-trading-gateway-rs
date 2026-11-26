@@ -33,16 +33,19 @@ generation. Привязка по DATA не называется отдельн�
 READY не доказывает готовность моделей; REST не выдаётся за свежий WS.
 Секреты, account_id, subscription key и произвольный ответ брокера не выводятся.
 
-Локальные проверки: unit/negative, реальный loopback WS, временный Redis и
-перезапуск fixture-процесса. Они НЕ являются FINAM soak или доказательством
-всех crash frontiers полного gateway. Подробности и команды — в
+Локальные проверки: unit/negative, реальный loopback HTTP/WS, временный Redis,
+reconnect/resync, новый процесс gateway после SIGKILL, SIGTERM/join, потеря
+фактического ответа Redis после записи и STOP во время startup/resync.
+Они НЕ являются FINAM soak или доказательством всех crash frontiers gateway.
+Подробности и команды — в
 [README crate](../../crates/finam-md-gateway/README.md).
 
 ## Остаток до подключения моделей
 
-1. Замкнуть интеграционный тест всего driver: HTTP auth/history + WS + Redis,
-   включая fault/restart/resync и неоднозначный ответ публикации. Отдельно
-   проверить бюджет восстановления и STOP, а не только компоненты.
+1. Сквозной M1 driver локально проверен: HTTP auth/history + WS + Redis,
+   reconnect/resync, process restart, неоднозначный ответ публикации и STOP.
+   Fixture transport не подменяет реальную FINAM-квалификацию. Recovery/clock/
+   latency проверяются дальше в необходимом объёме для M10 и bounded smoke.
 2. Добавить canonical sparse M10 и session/terminal/EOD. Не менять границы,
    не ждать REST-аудит на критическом пути допустимого WS; обязательный recovery
    остаётся источником недостающих данных. Проверить курсор M1/M10 через restart.

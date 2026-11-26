@@ -7,7 +7,7 @@ The shared accepted transport/model code is unchanged.
 
 This is a development slice, **not operational acceptance or a deployment**.
 M10 production, session/EOD completeness, model attachment and full gateway
-crash/soak qualification are not implemented/claimed by this increment.
+crash/soak qualification are not claimed by this increment.
 
 ## Entry and safety
 
@@ -45,6 +45,9 @@ account and zero-delay RTSX permission. Renewal begins with a120s margin;
 it does not tear down an established BARS subscription. A new command cannot
 reuse an expired or cancelled cached grant. Security/account drift is terminal;
 known unavailability is bounded retry, never an alternative account/token.
+If renewal remains unavailable, the existing subscription cannot keep publishing
+beyond the last verified actual expiry: the publication loop checks an atomic
+deadline without waiting for the renewal HTTP mutex. No fictitious extension.
 
 Handshake completion -> SUBSCRIBE send -> first valid BARS DATA binds the
 subscription key. These are distinct observations, not a fabricated explicit
@@ -97,6 +100,9 @@ On failures: `TRANSPORT_LOST`, `BACKOFF`, new generation; then repeat auth,
 connection/binding/resync and confirmed cursor. `READY` means subscription +
 range resync, **not model/live readiness**; `fresh_bar_observed` is separate.
 Redis outage, corruption, revisions, auth failure and STOP remain distinguishable.
+SOURCE_HOLD distinguishes an integrity/source refusal from SECURITY_HOLD.
+STOP also cancels initial Redis/auth/connect and in-flight resync; it does not
+wait for the next HTTP response before dropping/joining the owned WS pump.
 `fresh_bar_observed` requires a recent WS-origin closed record, not merely a
 recent REST recovery record. It is still not a latency/SLA qualification.
 
@@ -129,7 +135,7 @@ cargo clippy -p finam-md-gateway --all-targets --offline --locked -- -D warnings
 python3 -B -m unittest discover -s scripts -p test_finam_md_log_view.py
 ```
 
-The two ignored Redis integration tests require `FINAM_MD_TEST_REDIS_URL`
+The original two ignored publication integration tests require `FINAM_MD_TEST_REDIS_URL`
 pointing to a **new disposable local Redis, DB1–15**. Run each by its exact name
 with `-- --ignored --test-threads=1`:
 `real_redis_forgotten_receipt_duplicate_revision_and_corruption` and
@@ -137,8 +143,27 @@ with `-- --ignored --test-threads=1`:
 `fixture_publication_child` is a parent-controlled helper, not a separate gate.
 Do not point these tests at an existing operational Redis.
 
-The tests do not prove real FINAM latency, complete HTTP+WS+Redis composition,
-gateway-process SIGKILL during each IO frontier, Redis server/power-loss
-durability, canonical M10/terminal/EOD or model parity. Those remain explicit
-acceptance work. Do not attach shadow or advertise a qualified restart/soak
-until these relevant gates pass. Do not reboot the VPS or fault-inject P0.
+The next local qualification composes the actual worker/supervisor with cfg(test)
+loopback auth/history/WS transports and an actual temporary Redis. It exercises
+reconnect/resync, a new gateway PID after SIGKILL, SIGTERM/join/exit0, and a TCP
+proxy that drops the reply AFTER Redis commits APPENDED. Startup STOP is checked
+during delayed auth and delayed history; missing bars field cannot produce READY.
+The test-only loopback seam is absent from the operational executable. The
+fixture HTTP adapter is not the production fixed-origin HTTP adapter; it supplies
+synthetic FINAM-shaped evidence to the SAME admission and lifecycle driver.
+
+Reproduce all six explicitly selected Redis/composition parent tests, ordinary
+unit tests, regressions, clippy/build/viewer checks, and retained evidence:
+
+```text
+python3 -B scripts/test_finam_md_gateway_local.py --output /absolute/new/evidence-directory
+```
+
+It starts only its own loopback Redis, uses DB15 and removes that process/directory.
+It never calls FINAM or the VPS. Redis is nonpersistent FOR FIXTURES ONLY.
+
+The tests do not prove real FINAM latency/rotation/soak, all gateway IO crash
+frontiers, Linux/systemd behaviour, Redis server/power-loss durability, canonical
+M10/terminal/EOD or model parity. Those remain explicit acceptance work. Do not
+attach shadow or advertise operational readiness. Do not reboot the VPS or
+fault-inject P0.

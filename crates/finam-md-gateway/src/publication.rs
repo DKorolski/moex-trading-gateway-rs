@@ -167,7 +167,13 @@ impl Publisher {
             tokio::time::timeout(Duration::from_secs(3), q.query_async(&mut c))
                 .await
                 .map_err(|_| Error::RedisUnavailable)?
-                .map_err(|_| Error::RedisUnavailable)?;
+                .map_err(|e: redis::RedisError| {
+                    if e.code() == Some("WRONGTYPE") {
+                        Error::CanonicalIntegrity
+                    } else {
+                        Error::RedisUnavailable
+                    }
+                })?;
         let Some(row) = r.ids.first() else {
             return Ok(None);
         };
@@ -225,6 +231,8 @@ impl Publisher {
         Ok(result)
     }
 }
+#[cfg(test)]
+mod reply_loss;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

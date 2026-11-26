@@ -34,10 +34,69 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
 };
 
+/// Production has only fixed-origin adapters. The loopback transport seam is
+/// compiled exclusively into tests, never selected by config/env in a release.
+struct Upstream {
+    auth: Arc<Auth>,
+    account: String,
+    #[cfg(test)]
+    wire: Option<Arc<test_support::Wire>>,
+}
+impl Upstream {
+    fn production(secret: SecretToken, account: String) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            auth: Auth::new(secret, account.clone())?,
+            account,
+            #[cfg(test)]
+            wire: None,
+        }))
+    }
+    async fn grant(&self) -> Result<crate::auth::Grant> {
+        #[cfg(test)]
+        if let Some(wire) = &self.wire {
+            return self.auth.get_with(|| wire.issue()).await;
+        }
+        self.auth.grant().await
+    }
+    async fn history(
+        &self,
+        i: ShadowInstrument,
+        token: &broker_finam::AccessToken,
+        plan: &ClosedM1RequestPlan,
+    ) -> Result<broker_finam::sparse_m10::ClosedM1SnapshotEvidenceV1> {
+        #[cfg(test)]
+        if let Some(wire) = &self.wire {
+            return wire.history(i, token, plan).await;
+        }
+        let client = if i == ShadowInstrument::Imoexf {
+            Stage8bP1fO2GetOnlyClientV1::new(self.account.clone())
+        } else {
+            Stage8bP1fO2GetOnlyClientV1::for_shadow_instrument(self.account.clone(), i)
+        }
+        .map_err(|_| Error::Config)?;
+        let attempts = std::sync::atomic::AtomicU64::new(0);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            client.fetch_closed_m1_primary(token, plan, &attempts),
+        )
+        .await
+        .map_err(|_| Error::Read)?
+        .map_err(|e| match e {
+            PrimaryGetFailure::Timeout | PrimaryGetFailure::Unavailable => Error::Read,
+            PrimaryGetFailure::Authentication => Error::AuthBinding,
+            _ => Error::Protocol,
+        })
+    }
+}
+
 pub async fn run(c: Config, secret: SecretToken) -> Result<()> {
     c.validate()?;
+    let auth = Upstream::production(secret, c.account_id.clone())?;
+    supervise(c, auth).await
+}
+async fn supervise(c: Config, auth: Arc<Upstream>) -> Result<()> {
+    c.validate()?;
     let c = Arc::new(c);
-    let auth = Auth::new(secret, c.account_id.clone())?;
     let (stop, rx) = watch::channel(false);
     let mut tasks = tokio::task::JoinSet::new();
     for i in &c.instruments {
@@ -48,7 +107,11 @@ pub async fn run(c: Config, secret: SecretToken) -> Result<()> {
             let result = worker(c, a, i, j.clone(), s, r).await;
             if let Err(e) = result {
                 let _ = j.emit(
-                    Event::SecurityHold,
+                    if matches!(e, Error::AuthBinding | Error::AuthLifetime | Error::Clock) {
+                        Event::SecurityHold
+                    } else {
+                        Event::SourceHold
+                    },
                     0,
                     Details {
                         reason: Some(e),
@@ -80,7 +143,7 @@ pub async fn run(c: Config, secret: SecretToken) -> Result<()> {
     loop {
         tokio::select! {
          _=&mut timeout=>break,
-         _=&mut signal=>break,
+         r=&mut signal=>{failed|=r.is_err();break},
          next=tasks.join_next()=>match next {None=>break,Some(Ok(Ok(())))=>{},Some(Ok(Err(_)))|Some(Err(_))=>failed=true},
          _=async{let mut r=rx.clone();while !*r.borrow_and_update(){if r.changed().await.is_err(){break}}}=>break,
         }
@@ -108,7 +171,7 @@ pub async fn run(c: Config, secret: SecretToken) -> Result<()> {
 
 async fn worker(
     c: Arc<Config>,
-    auth: Arc<Auth>,
+    auth: Arc<Upstream>,
     i: ShadowInstrument,
     j: Arc<Journal>,
     stop: watch::Sender<bool>,
@@ -238,7 +301,12 @@ fn p_handshake_sent(p: &Protocol) -> bool {
     p.subscription_sent()
 }
 
-async fn connect(grant: &crate::auth::Grant) -> Result<Socket> {
+async fn connect(upstream: &Upstream, grant: &crate::auth::Grant) -> Result<Socket> {
+    #[cfg(test)]
+    if let Some(wire) = &upstream.wire {
+        return wire.connect().await;
+    }
+    let _ = upstream;
     let mut request = "wss://api.finam.ru/ws"
         .into_client_request()
         .map_err(|_| Error::Config)?;
@@ -263,37 +331,45 @@ async fn connect(grant: &crate::auth::Grant) -> Result<Socket> {
 }
 async fn iteration(
     c: Arc<Config>,
-    auth: Arc<Auth>,
+    auth: Arc<Upstream>,
     i: ShadowInstrument,
     j: Arc<Journal>,
     gen: u64,
     progress: Arc<AtomicBool>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
-    let publisher = Publisher::connect(&c.redis_url, &c.prefix(), i).await?;
-    j.emit(Event::RedisConnected, gen, Details::default())?;
-    let previous = publisher.checkpoint().await?;
-    j.emit(
-        Event::CheckpointLoaded,
-        gen,
-        Details {
-            cursor_open_ms: previous.as_ref().map(|r| r.open_ms),
-            ..Default::default()
-        },
-    )?;
-    let grant = auth.grant().await?;
-    j.emit(
-        Event::AuthReady,
-        gen,
-        Details {
-            auth_generation: Some(grant.generation),
-            expires_at_ms: Some(grant.expires_at_ms),
-            ..Default::default()
-        },
-    )?;
-    j.emit(Event::WsConnecting, gen, Details::default())?;
-    let socket = connect(&grant).await?;
-    j.emit(Event::WsConnected, gen, Details::default())?;
+    let setup = async {
+        let publisher = Publisher::connect(&c.redis_url, &c.prefix(), i).await?;
+        j.emit(Event::RedisConnected, gen, Details::default())?;
+        let previous = publisher.checkpoint().await?;
+        j.emit(
+            Event::CheckpointLoaded,
+            gen,
+            Details {
+                cursor_open_ms: previous.as_ref().map(|r| r.open_ms),
+                ..Default::default()
+            },
+        )?;
+        let grant = auth.grant().await?;
+        j.emit(
+            Event::AuthReady,
+            gen,
+            Details {
+                auth_generation: Some(grant.generation),
+                expires_at_ms: Some(grant.expires_at_ms),
+                ..Default::default()
+            },
+        )?;
+        j.emit(Event::WsConnecting, gen, Details::default())?;
+        let socket = connect(&auth, &grant).await?;
+        j.emit(Event::WsConnected, gen, Details::default())?;
+        Ok::<_, Error>((publisher, previous, socket, grant))
+    };
+    let (publisher, previous, socket, grant) = tokio::select! {
+        biased;
+        _=wait_stop(&mut stop)=>return Ok(()),
+        result=setup=>result?,
+    };
     let (tx, mut frames) = mpsc::channel(1024);
     let mut handle = tokio::spawn(pump(socket, grant, i, j.clone(), gen, tx));
     // Abort-on-drop covers STOP/cancellation even during a REST request.
@@ -332,7 +408,7 @@ async fn iteration(
                  _=refresh.tick()=>{if renewal.is_empty(){let a=auth.clone();renewal.spawn(async move{a.grant().await});}},
                  outcome=renewal.join_next(),if !renewal.is_empty()=>{match outcome.ok_or(Error::AuthUnavailable)?.map_err(|_|Error::AuthUnavailable)?{Ok(g)=>j.emit(Event::AuthReady,gen,Details{auth_generation:Some(g.generation),expires_at_ms:Some(g.expires_at_ms),..Default::default()})?,Err(e)if e.retryable()=>{},Err(e)=>return Err(e)}},
                  _=tick.tick()=>{
-                  let now=Utc::now().timestamp_millis();let closed:Vec<_>=pending.keys().copied().take_while(|k|k.saturating_add(61000)<=now).collect();
+                  let now=Utc::now().timestamp_millis();if !auth.auth.authorization_alive(now){return Err(Error::AuthUnavailable)}let closed:Vec<_>=pending.keys().copied().take_while(|k|k.saturating_add(61000)<=now).collect();
                   for key in closed {let (mut bar,received)=pending.remove(&key).ok_or(Error::Range)?;bar.is_final=true;
                    let source=if bar.source_kind==broker_core::MarketDataSourceKind::LiveStream{Origin::WsObserved}else{Origin::RestRecovery};
                    // A forming row was received earlier; finalization time is separate from
@@ -344,13 +420,21 @@ async fn iteration(
                 }
             }
         };
-        tokio::select! {biased;_=stop.changed()=>Ok(()),r=work=>r}
+        tokio::select! {biased;_=wait_stop(&mut stop)=>Ok(()),r=work=>r}
     };
     if !joined {
         handle.abort();
         let _ = handle.await;
     }
     result
+}
+
+async fn wait_stop(stop: &mut watch::Receiver<bool>) {
+    while !*stop.borrow_and_update() {
+        if stop.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 fn fresh_ws_record(record: Option<&Record>, now: i64) -> bool {
@@ -389,7 +473,7 @@ async fn publish(
 }
 async fn resync(
     c: &Config,
-    a: &Auth,
+    a: &Upstream,
     p: &Publisher,
     i: ShadowInstrument,
     j: &Journal,
@@ -397,13 +481,6 @@ async fn resync(
     frontier: (&AtomicBool, Option<i64>),
 ) -> Result<()> {
     let (progress, previous) = frontier;
-    let client = if i == ShadowInstrument::Imoexf {
-        Stage8bP1fO2GetOnlyClientV1::new(c.account_id.clone())
-    } else {
-        Stage8bP1fO2GetOnlyClientV1::for_shadow_instrument(c.account_id.clone(), i)
-    }
-    .map_err(|_| Error::Config)?;
-    let attempts = std::sync::atomic::AtomicU64::new(0);
     let cut = (Utc::now().timestamp_millis() - 1000).div_euclid(60000) * 60000;
     let mut start = previous
         .map_or(cut - i64::from(c.bootstrap_minutes) * 60000, |v| v - 120000)
@@ -425,17 +502,7 @@ async fn resync(
         let finish = DateTime::<Utc>::from_timestamp_millis(end).ok_or(Error::Range)?;
         let plan =
             ClosedM1RequestPlan::new(begin, finish, vec![finish]).map_err(|_| Error::Range)?;
-        let evidence = tokio::time::timeout(
-            Duration::from_secs(5),
-            client.fetch_closed_m1_primary(&g.token, &plan, &attempts),
-        )
-        .await
-        .map_err(|_| Error::Read)?
-        .map_err(|e| match e {
-            PrimaryGetFailure::Timeout | PrimaryGetFailure::Unavailable => Error::Read,
-            PrimaryGetFailure::Authentication => Error::AuthBinding,
-            _ => Error::Protocol,
-        })?;
+        let evidence = a.history(i, &g.token, &plan).await?;
         let received = evidence.parts.first().ok_or(Error::Protocol)?.received_at;
         let admitted = AdmittedClosedM1Snapshot::admit_for(i, evidence, &plan, Utc::now())
             .map_err(|_| Error::Protocol)?;
@@ -463,9 +530,18 @@ async fn resync(
 }
 
 #[cfg(test)]
+mod test_support;
+#[cfg(test)]
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+    #[tokio::test]
+    async fn already_latched_stop_does_not_wait_for_a_second_notification() {
+        let (_tx, mut rx) = watch::channel(true);
+        tokio::time::timeout(Duration::from_millis(10), wait_stop(&mut rx))
+            .await
+            .unwrap();
+    }
     #[test]
     fn rest_resync_is_not_fresh_ws_evidence() {
         let mut r = crate::publication::tests::record();

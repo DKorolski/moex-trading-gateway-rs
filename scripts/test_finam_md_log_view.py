@@ -7,4 +7,9 @@ class LogView(unittest.TestCase):
         text=render(v,ZoneInfo('Europe/Moscow'));self.assertIn('BARS_RECEIVED',text);self.assertIn('gen=2',text);self.assertIn('rows=1',text);self.assertNotIn('DO_NOT_PRINT',text)
     def test_foreign_schema_and_provider_strings_are_not_logs(self):
         for v in [dict(schema='provider',event='START',instrument='imoexf'),dict(schema='finam.md.lifecycle.v1',event='PRIVATE_PROVIDER_STRING',instrument='imoexf')]:self.assertIsNone(render(v,ZoneInfo('Europe/Moscow')))
+    def test_restart_pid_and_source_hold_remain_distinguishable(self):
+        v=dict(schema='finam.md.lifecycle.v1',event='SOURCE_HOLD',instrument='imoexf',at_ms=1795680000000,connection_generation=1,pid=101,sequence=7,details=dict(reason='CANONICAL_INTEGRITY'))
+        first=render(v,ZoneInfo('Europe/Moscow'));v['pid']=102
+        second=render(v,ZoneInfo('Europe/Moscow'))
+        self.assertIn('pid=101',first);self.assertIn('pid=102',second);self.assertIn('sequence=7',second);self.assertIn('SOURCE_HOLD',second);self.assertIn('CANONICAL_INTEGRITY',second);self.assertNotEqual(first,second)
 if __name__=='__main__':unittest.main()

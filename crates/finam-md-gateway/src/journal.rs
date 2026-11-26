@@ -31,6 +31,7 @@ pub enum Event {
     Heartbeat,
     Stopped,
     SecurityHold,
+    SourceHold,
 }
 #[derive(Default, Serialize)]
 pub struct Details {
@@ -65,6 +66,8 @@ pub struct Journal {
     seq: AtomicU64,
     start: Instant,
     pid: u32,
+    #[cfg(test)]
+    lines: std::sync::Mutex<Vec<serde_json::Value>>,
 }
 impl Journal {
     pub fn new(run: String, instrument: ShadowInstrument) -> Self {
@@ -74,6 +77,8 @@ impl Journal {
             seq: AtomicU64::new(0),
             start: Instant::now(),
             pid: std::process::id(),
+            #[cfg(test)]
+            lines: std::sync::Mutex::new(Vec::new()),
         }
     }
     pub fn line(&self, event: Event, generation: u64, details: Details) -> Result<Vec<u8>> {
@@ -93,7 +98,17 @@ impl Journal {
         let b = self.line(event, generation, details)?;
         out.write_all(&b)
             .and_then(|_| out.flush())
-            .map_err(|_| Error::LogWrite)
+            .map_err(|_| Error::LogWrite)?;
+        #[cfg(test)]
+        self.lines
+            .lock()
+            .unwrap()
+            .push(serde_json::from_slice(&b).unwrap());
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_lines(&self) -> Vec<serde_json::Value> {
+        self.lines.lock().unwrap().clone()
     }
 }
 #[cfg(test)]
