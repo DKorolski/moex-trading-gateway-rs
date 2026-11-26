@@ -1,0 +1,589 @@
+//! M1-only operational driver. Redis cursor belongs to MD, never to a model.
+use crate::{
+    auth::Auth,
+    config::Config,
+    journal::{Details, Event, Journal},
+    protocol::{Observed, Protocol},
+    publication::{Origin, Published, Publisher, Record},
+    Error, Result,
+};
+use broker_core::event::Bar;
+use broker_finam::{
+    sparse_m10::{AdmittedClosedM1Snapshot, ClosedM1RequestPlan},
+    PrimaryGetFailure, SecretToken, ShadowInstrument, Stage8bP1fO2GetOnlyClientV1,
+};
+use chrono::{DateTime, Utc};
+use futures_util::{SinkExt, StreamExt};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, watch},
+    time::Instant,
+};
+use tokio_tungstenite::{
+    connect_async_with_config,
+    tungstenite::{
+        client::IntoClientRequest, http::HeaderValue, protocol::WebSocketConfig, Message,
+    },
+    MaybeTlsStream, WebSocketStream,
+};
+
+pub async fn run(c: Config, secret: SecretToken) -> Result<()> {
+    c.validate()?;
+    let c = Arc::new(c);
+    let auth = Auth::new(secret, c.account_id.clone())?;
+    let (stop, rx) = watch::channel(false);
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in &c.instruments {
+        let (c, a, s, r) = (c.clone(), auth.clone(), stop.clone(), rx.clone());
+        let i = *i;
+        tasks.spawn(async move {
+            let j = Arc::new(Journal::new(c.run_id.clone(), i));
+            let result = worker(c, a, i, j.clone(), s, r).await;
+            if let Err(e) = result {
+                let _ = j.emit(
+                    Event::SecurityHold,
+                    0,
+                    Details {
+                        reason: Some(e),
+                        ..Default::default()
+                    },
+                );
+            }
+            result
+        });
+    }
+    let timeout = tokio::time::sleep(Duration::from_secs(c.run_for_seconds));
+    tokio::pin!(timeout);
+    let signal = async {
+        #[cfg(unix)]
+        {
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .map_err(|_| Error::Config)?;
+            tokio::select! {_=tokio::signal::ctrl_c()=>{},_=term.recv()=>{}}
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        Ok::<(), Error>(())
+    };
+    tokio::pin!(signal);
+    let mut failed = false;
+    loop {
+        tokio::select! {
+         _=&mut timeout=>break,
+         _=&mut signal=>break,
+         next=tasks.join_next()=>match next {None=>break,Some(Ok(Ok(())))=>{},Some(Ok(Err(_)))|Some(Err(_))=>failed=true},
+         _=async{let mut r=rx.clone();while !*r.borrow_and_update(){if r.changed().await.is_err(){break}}}=>break,
+        }
+    }
+    let _ = stop.send(true);
+    let joined = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(r) = tasks.join_next().await {
+            if !matches!(r, Ok(Ok(()))) {
+                failed = true;
+            }
+        }
+    })
+    .await;
+    if joined.is_err() {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        return Err(Error::Stopped);
+    }
+    if failed {
+        Err(Error::Protocol)
+    } else {
+        Ok(())
+    }
+}
+
+async fn worker(
+    c: Arc<Config>,
+    auth: Arc<Auth>,
+    i: ShadowInstrument,
+    j: Arc<Journal>,
+    stop: watch::Sender<bool>,
+    mut rx: watch::Receiver<bool>,
+) -> Result<()> {
+    j.emit(Event::Start, 0, Details::default())?;
+    let mut generation = 0u64;
+    let mut fault_since: Option<Instant> = None;
+    let mut attempts = 0u32;
+    loop {
+        if *rx.borrow() {
+            break;
+        }
+        generation = generation.checked_add(1).ok_or(Error::Range)?;
+        let progress = Arc::new(AtomicBool::new(false));
+        let work = iteration(
+            c.clone(),
+            auth.clone(),
+            i,
+            j.clone(),
+            generation,
+            progress.clone(),
+            rx.clone(),
+        );
+        let result = work.await;
+        if *rx.borrow() {
+            break;
+        }
+        if progress.load(Ordering::SeqCst) {
+            fault_since = None;
+            attempts = 0;
+        }
+        match result {
+            Ok(()) => break,
+            Err(e) if !e.retryable() => {
+                if matches!(e, Error::AuthBinding | Error::AuthLifetime | Error::Clock) {
+                    let _ = stop.send(true);
+                }
+                return Err(e);
+            }
+            Err(e) => {
+                let began = *fault_since.get_or_insert_with(Instant::now);
+                if began.elapsed() >= Duration::from_secs(600) {
+                    return Err(Error::RecoveryExhausted);
+                }
+                j.emit(
+                    Event::TransportLost,
+                    generation,
+                    Details {
+                        reason: Some(e),
+                        ..Default::default()
+                    },
+                )?;
+                let base = [1000u64, 2000, 4000, 8000, 16000, 30000][(attempts as usize).min(5)];
+                attempts = attempts.saturating_add(1);
+                let jitter = (std::process::id() as u64 + generation * 17) % 401;
+                let delay = (base * (800 + jitter) / 1000).min(
+                    Duration::from_secs(600)
+                        .saturating_sub(began.elapsed())
+                        .as_millis() as u64,
+                );
+                j.emit(
+                    Event::Backoff,
+                    generation,
+                    Details {
+                        reason: Some(e),
+                        delay_ms: Some(delay),
+                        ..Default::default()
+                    },
+                )?;
+                tokio::select! {_=rx.changed()=>break,_=tokio::time::sleep(Duration::from_millis(delay))=>{}}
+            }
+        }
+    }
+    j.emit(Event::Stopped, generation, Details::default())?;
+    Ok(())
+}
+
+type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+struct Batch {
+    rows: Vec<Bar>,
+    received: i64,
+    bound: bool,
+}
+async fn pump(
+    mut ws: Socket,
+    grant: crate::auth::Grant,
+    i: ShadowInstrument,
+    j: Arc<Journal>,
+    gen: u64,
+    tx: mpsc::Sender<Batch>,
+) -> Result<()> {
+    let mut p = Protocol::new(i);
+    let began = Instant::now();
+    let mut last_rx = Utc::now().timestamp_millis();
+    let mut last_ping = Instant::now();
+    let mut pong: Option<(Instant, Vec<u8>)> = None;
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+         _=tick.tick()=>{
+          if !p.bound()&&began.elapsed()>Duration::from_secs(5)&&!p_handshake_sent(&p){return Err(Error::SubscribeTimeout)}
+          if pong.as_ref().is_some_and(|(at,_)|at.elapsed()>Duration::from_secs(5)){return Err(Error::Heartbeat)}
+          if pong.is_none()&&last_ping.elapsed()>=Duration::from_secs(15){let payload=gen.to_be_bytes().to_vec();tokio::time::timeout(Duration::from_secs(2),ws.send(Message::Ping(payload.clone()))).await.map_err(|_|Error::Send)?.map_err(|_|Error::Send)?;pong=Some((Instant::now(),payload));last_ping=Instant::now();j.emit(Event::Heartbeat,gen,Details{received_at_ms:Some(last_rx),..Default::default()})?;}
+         },
+         message=ws.next()=>{
+          let message=message.ok_or(Error::Closed)?.map_err(|_|Error::Read)?;let now=Utc::now();last_rx=now.timestamp_millis();
+          match message {
+           Message::Text(text)=>match p.receive(&text,now)?{
+            Observed::Handshake=>{j.emit(Event::Handshake,gen,Details::default())?;if now.timestamp_millis()>=grant.expires_at_ms-1000{return Err(Error::AuthUnavailable)}let request=broker_finam::build_ws_subscribe_bars_request(i.venue_symbol(),"TIME_FRAME_M1",&grant.token);tokio::time::timeout(Duration::from_secs(2),ws.send(Message::Text(request.to_string()))).await.map_err(|_|Error::Send)?.map_err(|_|Error::Send)?;p.sent()?;j.emit(Event::SubscribeSent,gen,Details::default())?;},
+            Observed::Closed=>return Err(Error::Closed),Observed::Ignored=>{},
+            Observed::Bars{bound_now,rows,snapshot_rows}=>{
+             if bound_now{j.emit(Event::BarsSubscriptionBound,gen,Details::default())?;}
+             j.emit(Event::BarsReceived,gen,Details{rows:Some(rows.len()),first_open_ms:rows.iter().map(|b|b.open_ts.timestamp_millis()).min(),last_open_ms:rows.iter().map(|b|b.open_ts.timestamp_millis()).max(),received_at_ms:Some(last_rx),history_snapshot_rows:Some(snapshot_rows),..Default::default()})?;
+             tx.try_send(Batch{rows,received:last_rx,bound:true}).map_err(|_|Error::Backpressure)?;
+            },
+           },
+           Message::Ping(_)=>{tokio::time::timeout(Duration::from_secs(2),ws.flush()).await.map_err(|_|Error::Send)?.map_err(|_|Error::Send)?;},
+           Message::Pong(payload)=>{if pong.as_ref().is_some_and(|(_,p)|p==&payload){pong=None;}},
+           Message::Close(_)=>return Err(Error::Closed),_=>return Err(Error::Protocol),
+          }
+         }
+        }
+    }
+}
+fn p_handshake_sent(p: &Protocol) -> bool {
+    p.subscription_sent()
+}
+
+async fn connect(grant: &crate::auth::Grant) -> Result<Socket> {
+    let mut request = "wss://api.finam.ru/ws"
+        .into_client_request()
+        .map_err(|_| Error::Config)?;
+    let mut header = HeaderValue::from_str(grant.token.as_str()).map_err(|_| Error::AuthBinding)?;
+    header.set_sensitive(true);
+    request.headers_mut().insert("Authorization", header);
+    let config = WebSocketConfig {
+        write_buffer_size: 0,
+        max_write_buffer_size: 512 * 1024,
+        max_message_size: Some(256 * 1024),
+        max_frame_size: Some(256 * 1024),
+        ..Default::default()
+    };
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        connect_async_with_config(request, Some(config), true),
+    )
+    .await
+    .map_err(|_| Error::Connect)?
+    .map(|v| v.0)
+    .map_err(|_| Error::Connect)
+}
+async fn iteration(
+    c: Arc<Config>,
+    auth: Arc<Auth>,
+    i: ShadowInstrument,
+    j: Arc<Journal>,
+    gen: u64,
+    progress: Arc<AtomicBool>,
+    mut stop: watch::Receiver<bool>,
+) -> Result<()> {
+    let publisher = Publisher::connect(&c.redis_url, &c.prefix(), i).await?;
+    j.emit(Event::RedisConnected, gen, Details::default())?;
+    let previous = publisher.checkpoint().await?;
+    j.emit(
+        Event::CheckpointLoaded,
+        gen,
+        Details {
+            cursor_open_ms: previous.as_ref().map(|r| r.open_ms),
+            ..Default::default()
+        },
+    )?;
+    let grant = auth.grant().await?;
+    j.emit(
+        Event::AuthReady,
+        gen,
+        Details {
+            auth_generation: Some(grant.generation),
+            expires_at_ms: Some(grant.expires_at_ms),
+            ..Default::default()
+        },
+    )?;
+    j.emit(Event::WsConnecting, gen, Details::default())?;
+    let socket = connect(&grant).await?;
+    j.emit(Event::WsConnected, gen, Details::default())?;
+    let (tx, mut frames) = mpsc::channel(1024);
+    let mut handle = tokio::spawn(pump(socket, grant, i, j.clone(), gen, tx));
+    // Abort-on-drop covers STOP/cancellation even during a REST request.
+    struct Abort(tokio::task::AbortHandle);
+    impl Drop for Abort {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _guard = Abort(handle.abort_handle());
+    let mut joined = false;
+    let result = {
+        let work = async {
+            let synced = resync(
+                &c,
+                &auth,
+                &publisher,
+                i,
+                &j,
+                gen,
+                (&progress, previous.as_ref().map(|r| r.open_ms)),
+            );
+            tokio::pin!(synced);
+            tokio::select! {r=&mut handle=>{joined=true;return r.map_err(|_|Error::Closed)?},r=&mut synced=>r?}
+            let mut pending: BTreeMap<i64, (Bar, i64)> = BTreeMap::new();
+            let mut ready = false;
+            let mut bound = false;
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            let mut refresh = tokio::time::interval(Duration::from_secs(30));
+            let mut renewal = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                 biased;
+                 r=&mut handle=>{joined=true;return r.map_err(|_|Error::Closed)?},
+                 batch=frames.recv()=>{let b=batch.ok_or(Error::Closed)?;bound|=b.bound;for row in b.rows{pending.insert(row.open_ts.timestamp_millis(),(row,b.received));}if pending.len()>1024{return Err(Error::Backpressure)}},
+                 _=refresh.tick()=>{if renewal.is_empty(){let a=auth.clone();renewal.spawn(async move{a.grant().await});}},
+                 outcome=renewal.join_next(),if !renewal.is_empty()=>{match outcome.ok_or(Error::AuthUnavailable)?.map_err(|_|Error::AuthUnavailable)?{Ok(g)=>j.emit(Event::AuthReady,gen,Details{auth_generation:Some(g.generation),expires_at_ms:Some(g.expires_at_ms),..Default::default()})?,Err(e)if e.retryable()=>{},Err(e)=>return Err(e)}},
+                 _=tick.tick()=>{
+                  let now=Utc::now().timestamp_millis();let closed:Vec<_>=pending.keys().copied().take_while(|k|k.saturating_add(61000)<=now).collect();
+                  for key in closed {let (mut bar,received)=pending.remove(&key).ok_or(Error::Range)?;bar.is_final=true;
+                   let source=if bar.source_kind==broker_core::MarketDataSourceKind::LiveStream{Origin::WsObserved}else{Origin::RestRecovery};
+                   // A forming row was received earlier; finalization time is separate from
+                   // its original network receipt, never retimed to pretend Live delivery.
+                   let record=Record::from_bar(&bar,i,source,received,now,gen)?;publish(&publisher,&record,&j,gen,&progress).await?;
+                  }
+                  if bound&&!ready&&pending.iter().all(|(k,_)|k.saturating_add(61000)>now){let cp=publisher.checkpoint().await?;j.emit(Event::Ready,gen,Details{cursor_open_ms:cp.as_ref().map(|r|r.open_ms),fresh_bar_observed:Some(fresh_ws_record(cp.as_ref(),now)),..Default::default()})?;ready=true;}
+                 },
+                }
+            }
+        };
+        tokio::select! {biased;_=stop.changed()=>Ok(()),r=work=>r}
+    };
+    if !joined {
+        handle.abort();
+        let _ = handle.await;
+    }
+    result
+}
+
+fn fresh_ws_record(record: Option<&Record>, now: i64) -> bool {
+    record.is_some_and(|r| {
+        r.source == Origin::WsObserved
+            && r.close_ms <= now
+            && now.saturating_sub(r.close_ms) <= 180000
+    })
+}
+
+async fn publish(
+    p: &Publisher,
+    r: &Record,
+    j: &Journal,
+    gen: u64,
+    progress: &AtomicBool,
+) -> Result<()> {
+    let event = match p.publish(r).await? {
+        Published::Appended => {
+            progress.store(true, Ordering::SeqCst);
+            Event::BarPublished
+        }
+        Published::ExactDuplicate => Event::DuplicateSuppressed,
+        Published::RevisionObserved => Event::RevisionObserved,
+    };
+    j.emit(
+        event,
+        gen,
+        Details {
+            last_open_ms: Some(r.open_ms),
+            received_at_ms: Some(r.received_at_ms),
+            finalized_at_ms: Some(r.finalized_at_ms),
+            ..Default::default()
+        },
+    )
+}
+async fn resync(
+    c: &Config,
+    a: &Auth,
+    p: &Publisher,
+    i: ShadowInstrument,
+    j: &Journal,
+    gen: u64,
+    frontier: (&AtomicBool, Option<i64>),
+) -> Result<()> {
+    let (progress, previous) = frontier;
+    let client = if i == ShadowInstrument::Imoexf {
+        Stage8bP1fO2GetOnlyClientV1::new(c.account_id.clone())
+    } else {
+        Stage8bP1fO2GetOnlyClientV1::for_shadow_instrument(c.account_id.clone(), i)
+    }
+    .map_err(|_| Error::Config)?;
+    let attempts = std::sync::atomic::AtomicU64::new(0);
+    let cut = (Utc::now().timestamp_millis() - 1000).div_euclid(60000) * 60000;
+    let mut start = previous
+        .map_or(cut - i64::from(c.bootstrap_minutes) * 60000, |v| v - 120000)
+        .max(60000);
+    j.emit(
+        Event::ResyncStarted,
+        gen,
+        Details {
+            first_open_ms: Some(start),
+            last_open_ms: Some(cut),
+            cursor_open_ms: previous,
+            ..Default::default()
+        },
+    )?;
+    while start < cut {
+        let end = (start + 15 * 60000).min(cut);
+        let g = a.grant().await?;
+        let begin = DateTime::<Utc>::from_timestamp_millis(start).ok_or(Error::Range)?;
+        let finish = DateTime::<Utc>::from_timestamp_millis(end).ok_or(Error::Range)?;
+        let plan =
+            ClosedM1RequestPlan::new(begin, finish, vec![finish]).map_err(|_| Error::Range)?;
+        let evidence = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.fetch_closed_m1_primary(&g.token, &plan, &attempts),
+        )
+        .await
+        .map_err(|_| Error::Read)?
+        .map_err(|e| match e {
+            PrimaryGetFailure::Timeout | PrimaryGetFailure::Unavailable => Error::Read,
+            PrimaryGetFailure::Authentication => Error::AuthBinding,
+            _ => Error::Protocol,
+        })?;
+        let received = evidence.parts.first().ok_or(Error::Protocol)?.received_at;
+        let admitted = AdmittedClosedM1Snapshot::admit_for(i, evidence, &plan, Utc::now())
+            .map_err(|_| Error::Protocol)?;
+        for b in admitted.bars() {
+            let r = Record::from_bar(
+                b,
+                i,
+                Origin::RestRecovery,
+                received.timestamp_millis(),
+                received.timestamp_millis(),
+                gen,
+            )?;
+            publish(p, &r, j, gen, progress).await?;
+        }
+        start = end;
+    }
+    j.emit(
+        Event::ResyncCompleted,
+        gen,
+        Details {
+            cursor_open_ms: p.checkpoint().await?.map(|r| r.open_ms),
+            ..Default::default()
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    #[test]
+    fn rest_resync_is_not_fresh_ws_evidence() {
+        let mut r = crate::publication::tests::record();
+        let now = r.close_ms + 2000;
+        assert!(fresh_ws_record(Some(&r), now));
+        r.source = Origin::RestRecovery;
+        assert!(!fresh_ws_record(Some(&r), now));
+        r.source = Origin::WsObserved;
+        assert!(!fresh_ws_record(Some(&r), r.close_ms - 1));
+        assert!(!fresh_ws_record(Some(&r), r.close_ms + 180001));
+        assert!(!fresh_ws_record(None, now));
+    }
+    #[tokio::test]
+    async fn four_actual_loopback_subscriptions_and_close_events() {
+        let journal = Arc::new(Journal::new(
+            "fixture-loopback-not-finam".into(),
+            ShadowInstrument::Imoexf,
+        ));
+        for generation in 1..=4 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                ws.send(Message::Text(
+                    r#"{"type":"EVENT","eventInfo":{"event":"HANDSHAKE_SUCCESS"}}"#.into(),
+                ))
+                .await
+                .unwrap();
+                let request = ws.next().await.unwrap().unwrap();
+                let Message::Text(request) = request else {
+                    panic!("missing SUBSCRIBE")
+                };
+                let v: serde_json::Value = serde_json::from_str(&request).unwrap();
+                assert_eq!(v["action"], "SUBSCRIBE");
+                assert_eq!(v["type"], "BARS");
+                assert_eq!(v["data"]["symbol"], "IMOEXF@RTSX");
+                assert_eq!(v["token"], "fixture-secret-never-log");
+                let label =
+                    DateTime::<Utc>::from_timestamp(Utc::now().timestamp().div_euclid(60) * 60, 0)
+                        .unwrap();
+                let frame = serde_json::json!({"type":"DATA","subscriptionType":"BARS","subscriptionKey":"fixture-key-not-logged","payload":{"symbol":"IMOEXF@RTSX","timeframe":"TIME_FRAME_M1","bars":[{"timestamp":label.to_rfc3339(),"open":"2000","high":"2001","low":"1999","close":"2000.5","volume":"1"}]}});
+                ws.send(Message::Text(frame.to_string())).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                ws.close(None).await.unwrap();
+            });
+            let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
+                .await
+                .unwrap();
+            let (tx, mut rx) = mpsc::channel(8);
+            let task = tokio::spawn(pump(
+                socket,
+                crate::auth::fixture_grant(),
+                ShadowInstrument::Imoexf,
+                journal.clone(),
+                generation,
+                tx,
+            ));
+            let batch = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(batch.bound);
+            assert_eq!(batch.rows.len(), 1);
+            assert!(!batch.rows[0].is_final);
+            let result = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.err(), Some(Error::Closed));
+            server.await.unwrap();
+            journal
+                .emit(
+                    Event::TransportLost,
+                    generation,
+                    Details {
+                        reason: Some(Error::Closed),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn malformed_first_data_cannot_establish_ready() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut s = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            s.send(Message::Text(
+                r#"{"type":"DATA","subscriptionType":"BARS","subscriptionKey":"fixture"}"#.into(),
+            ))
+            .await
+            .unwrap();
+        });
+        let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
+            .await
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        let j = Arc::new(Journal::new(
+            "fixture-malformed".into(),
+            ShadowInstrument::Imoexf,
+        ));
+        assert_eq!(
+            pump(
+                socket,
+                crate::auth::fixture_grant(),
+                ShadowInstrument::Imoexf,
+                j,
+                1,
+                tx
+            )
+            .await
+            .err(),
+            Some(Error::Protocol)
+        );
+        assert!(rx.recv().await.is_none());
+        peer.await.unwrap();
+    }
+}

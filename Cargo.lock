@@ -669,6 +669,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "finam-md-gateway"
+version = "0.1.0"
+dependencies = [
+ "broker-core",
+ "broker-finam",
+ "chrono",
+ "futures-util",
+ "libc",
+ "redis",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
 name = "finam-shadow-models"
 version = "0.1.0"
 dependencies = [
@@ -1615,6 +1633,7 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "ryu",
+ "sha1_smol",
  "tokio",
  "tokio-util",
  "url",

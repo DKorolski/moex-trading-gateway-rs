@@ -1,0 +1,144 @@
+# FINAM MD-only — first M1 increment
+
+Separate bounded executable, with no dependency on `finam-signal-shadow`,
+`finam-shadow-models` or strategy-runtime. Uses existing `broker-finam` HTTP,
+Decimal WS mapping, fixed catalog identities and admitted closed-M1 recovery.
+The shared accepted transport/model code is unchanged.
+
+This is a development slice, **not operational acceptance or a deployment**.
+M10 production, session/EOD completeness, model attachment and full gateway
+crash/soak qualification are not implemented/claimed by this increment.
+
+## Entry and safety
+
+`finam-md-gateway check-config /absolute/private-config.json` is file-only.
+`finam-md-gateway run /absolute/private-config.json` explicitly starts network IO.
+Both config and secret are private, owner UID, mode0600 with protected ancestors;
+there is no dotenv lookup or account selection from the returned account list.
+Redis is loopback, DB1–15 only, namespace `finam_md_v1:<run_id>:<symbol>:m1`.
+No DB0, trimming, key deletion, consumer/model or order dispatcher exists.
+
+Required config, with private values supplied locally (never commit them):
+
+```json
+{
+  "schema_version": 1,
+  "run_id": "md-m1-smoke-r0",
+  "account_id": "EXACT_SELECTED_PRIVATE_ACCOUNT",
+  "secret_file": "/run/finam-md-gateway/readonly-secret",
+  "redis_url": "redis://127.0.0.1:6379/15",
+  "instruments": ["imoexf", "usdrubf", "riz6"],
+  "run_for_seconds": 900,
+  "bootstrap_minutes": 30
+}
+```
+
+This is not an authorized operational Redis choice. Deployment must select an
+isolated instance/namespace and check its persistence; never copy the example
+onto an existing P0 data stream. RIZ6 is explicit, with no automatic rollover.
+
+## Behaviour
+
+Each instrument owns its WS connection and Redis cursor. Auth is shared,
+single-flight, checked against actual provider expires_at, readonly, selected
+account and zero-delay RTSX permission. Renewal begins with a120s margin;
+it does not tear down an established BARS subscription. A new command cannot
+reuse an expired or cancelled cached grant. Security/account drift is terminal;
+known unavailability is bounded retry, never an alternative account/token.
+
+Handshake completion -> SUBSCRIBE send -> first valid BARS DATA binds the
+subscription key. These are distinct observations, not a fabricated explicit
+provider ACK. Missing proto3 snapshot bool means false; explicit snapshots are
+context/recovery, never fresh live evidence. Identity/key/type/Decimal/timestamp
+checks reject malformed input. No QUOTES dependency.
+
+The WS pump/heartbeat is independent of REST and Redis waits. It answers ping,
+sends its own ping every15s and checks the matching pong within5s. Quiet BARS
+are not by themselves a disconnected transport. Initial no-DATA is not READY.
+
+Redis checkpoint is reread on every connection. Resync queries15-minute chunks
+from the retained cursor with2-minute overlap (or the explicitly configured
+initial lookback). It reuses the fixed-origin bounded-body GET-only client and
+`AdmittedClosedM1Snapshot::admit_for`: real completeness/length/hash/range checks,
+not `bars.len()==10`, a manufactured receipt or a new history implementation.
+The independent pump queues frames during REST; queue overflow triggers recovery.
+
+M1 observations finalize after close+1s from actual buffered data. Original
+network receipt, finalization and publication are distinct retained times.
+An original forming receipt is **not moved** beyond candle close. This is an
+as-observed publication cutoff, not proof of no later provider revision.
+
+Exact Redis IDs use M1 open milliseconds, with atomic append/dedup + readback.
+Equal redelivery preserves original record bytes/times, including after a lost
+caller receipt. Different values or previously unknown historical rows behind
+the frontier emit REVISION_OBSERVED and do not rewrite canonical history or
+promote a late revision to Live. They are diagnostics, not a completeness pass.
+Changed/corrupt stored records fail the affected lane. A different healthy
+instrument may proceed; shared account/security failure stops the group.
+
+Retry backoff1/2/4/8/16/30s +/-20%; no lifetime three-reconnect limit.
+The600s physical failure budget resets only on newly published canonical data,
+not a repeated subscribe/pong or duplicate prefix. The run remains bounded.
+
+## Logs
+
+Every transition is one compact `finam.md.lifecycle.v1` JSONL line: source,
+PID, sequence, connection generation, real UTC/monotonic times, typed event and
+allowlisted counters/cursors. No raw token, account, key, provider message or
+error Display/Debug. P0 unit/logs are unchanged.
+
+Typical event inventory (actual interleaving is recorded, not forced):
+
+`START`, `REDIS_CONNECTED`, `CHECKPOINT_LOADED`, `AUTH_READY`, `WS_CONNECTING`,
+`WS_CONNECTED`, `HANDSHAKE`, `SUBSCRIBE_SENT`, `BARS_SUBSCRIPTION_BOUND`,
+`BARS_RECEIVED`, `RESYNC_STARTED`, `RESYNC_COMPLETED`, `READY`, `BAR_PUBLISHED`.
+
+On failures: `TRANSPORT_LOST`, `BACKOFF`, new generation; then repeat auth,
+connection/binding/resync and confirmed cursor. `READY` means subscription +
+range resync, **not model/live readiness**; `fresh_bar_observed` is separate.
+Redis outage, corruption, revisions, auth failure and STOP remain distinguishable.
+`fresh_bar_observed` requires a recent WS-origin closed record, not merely a
+recent REST recovery record. It is still not a latency/SLA qualification.
+
+View an exported journal in Moscow time:
+
+```text
+python3 scripts/finam_md_log_view.py lifecycle.jsonl --tail 60
+```
+
+For a live stdin pipe, use `--stream` to render each incoming line immediately.
+The viewer does not itself follow a growing file or connect to the VPS.
+
+Local WS loopback traces carry `fixture-loopback-not-finam`. They must never be
+presented as actual FINAM observations. Real broker logs require a separately
+installed/authorized build and run; none has been started for this slice.
+
+## Tests and remaining work
+
+Local gates: auth/clock/rotation/cancellation, frame binding/snapshot/Decimal
+negatives, typed logs,4 actual WS loopback generations, actual temporary Redis
+append/readback/retry/revision/corruption, and2 killed fixture OS processes with
+exact retained Redis prefix and no second append. The child entry is `cfg(test)`
+only, not a production credential or endpoint override.
+
+Default checks (no FINAM or existing Redis required):
+
+```text
+cargo test -p finam-md-gateway --offline --locked
+cargo clippy -p finam-md-gateway --all-targets --offline --locked -- -D warnings
+python3 -B -m unittest discover -s scripts -p test_finam_md_log_view.py
+```
+
+The two ignored Redis integration tests require `FINAM_MD_TEST_REDIS_URL`
+pointing to a **new disposable local Redis, DB1–15**. Run each by its exact name
+with `-- --ignored --test-threads=1`:
+`real_redis_forgotten_receipt_duplicate_revision_and_corruption` and
+`os_process_kill_then_restart_reads_exact_redis_prefix`. The additional ignored
+`fixture_publication_child` is a parent-controlled helper, not a separate gate.
+Do not point these tests at an existing operational Redis.
+
+The tests do not prove real FINAM latency, complete HTTP+WS+Redis composition,
+gateway-process SIGKILL during each IO frontier, Redis server/power-loss
+durability, canonical M10/terminal/EOD or model parity. Those remain explicit
+acceptance work. Do not attach shadow or advertise a qualified restart/soak
+until these relevant gates pass. Do not reboot the VPS or fault-inject P0.

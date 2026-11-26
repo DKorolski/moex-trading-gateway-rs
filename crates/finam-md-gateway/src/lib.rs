@@ -1,0 +1,54 @@
+//! Independent MD-only M1 source. No model, paper runtime, orders or deployment.
+pub mod auth;
+pub mod config;
+pub mod journal;
+pub mod protocol;
+pub mod publication;
+pub mod service;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Error {
+    Config,
+    InputFile,
+    Clock,
+    AuthUnavailable,
+    AuthBinding,
+    AuthLifetime,
+    Connect,
+    Read,
+    Send,
+    Closed,
+    Heartbeat,
+    SubscribeTimeout,
+    Protocol,
+    Backpressure,
+    RedisUnavailable,
+    CanonicalIntegrity,
+    Numeric,
+    Range,
+    RecoveryExhausted,
+    LogWrite,
+    Stopped,
+}
+impl Error {
+    pub fn retryable(self) -> bool {
+        matches!(
+            self,
+            Self::AuthUnavailable
+                | Self::Connect
+                | Self::Read
+                | Self::Send
+                | Self::Closed
+                | Self::Heartbeat
+                | Self::SubscribeTimeout
+                | Self::Backpressure
+                | Self::RedisUnavailable
+        )
+    }
+}
+pub type Result<T> = std::result::Result<T, Error>;
+pub fn digest(b: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(b))
+}

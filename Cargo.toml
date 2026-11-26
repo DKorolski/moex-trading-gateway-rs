@@ -10,6 +10,7 @@ members = [
     "crates/runtime-command-bridge",
     "crates/runtime-durable-service",
     "crates/finam-signal-shadow",
+    "crates/finam-md-gateway",
 ]
 
 [workspace.package]
