@@ -1,6 +1,28 @@
 # Current status — FINAM migration / ALOR parity
 
-## Source checkpoint — 2026-11-19
+## MD-only checkpoint — 2026-11-27
+
+Accepted source/release: `bb6ccc96690e09d50897a2a55ccd4b36feaece3d`.
+The exact 27-Nov start-on-ready execution package is independently ACCEPTED and,
+after explicit owner approval, installed/armed once. Gateway started at 10:37 MSK;
+at 10:38, IMOEXF/USDRUBF/RIZ6 each reached READY and retained a newly observed
+closed WS M1 in the dedicated Redis. Normal STOP 11:21:30, absolute H 11:22 MSK.
+The completed bounded result is **PENDING**, not accepted by this source checkpoint.
+
+The accepted wrapper's text sources and 76 offline tests are now versioned under
+`deploy/finam-md-gateway`; binaries, archives, credentials and raw operation
+evidence are excluded. No Rust/strategy/ELF/CI change or live-order authority.
+Shadow models are not attached to this MD-only run; P0/legacy contours/DB0 are
+outside its modification scope. Residual recovery-label P2 requires raw causal
+lineage inspection if a natural reconnect occurs, not another pre-smoke source slice.
+
+See the [dated operational/Git checkpoint](stage-8/finam-md-gateway-ready-checkpoint-20261127.md)
+for exact identities, limits and next steps. Main publication is deferred until
+the smoke result and reconciliation of the pre-existing authority file-count drift.
+No main merge/push is claimed. Earlier entries below are historical checkpoints,
+not the current readiness decision.
+
+## Historical source checkpoint — 2026-11-19
 
 Accepted USD/RI managed library baseline: `545b832f`. Executable/input
 R0 `1a843321` is CHANGES REQUESTED. This branch contains the pending R1

@@ -1,5 +1,13 @@
 # FINAM: сначала независимый MD gateway
 
+Актуализация 27.11.2026: source/release `bb6ccc96` и exact-date execution приняты;
+после разрешения владельца gateway запущен в 10:37 МСК. Стартовый снимок 10:38
+подтверждает READY и новые закрытые WS M1 всех трёх инструментов в отдельном Redis.
+Bounded результат ещё PENDING до STOP/проверки после 11:22 МСК; модели не подключены.
+Точные identities, Git scope и ограничения — в
+[checkpoint 27 ноября](finam-md-gateway-ready-checkpoint-20261127.md).
+Запись ниже сохранена как план/история source-среза 26 ноября.
+
 Дата: 26.11.2026. Решение пользователя после HOLD separated host R1.
 Source baseline: `dc215abcf57b119d7b58a0495b0ba561b25feac2`.
 
