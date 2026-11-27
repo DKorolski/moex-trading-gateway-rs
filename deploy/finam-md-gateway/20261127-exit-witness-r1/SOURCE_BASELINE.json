@@ -1,0 +1,14 @@
+{
+  "status": "SOURCE_CORRECTION_CANDIDATE_NOT_DEPLOYABLE",
+  "base_wrapper_commit": "73428b5e",
+  "rust_source_commit": "bb6ccc96690e09d50897a2a55ccd4b36feaece3d",
+  "production_elf_sha256": "4f02d2ebdfcb5c86190af1e445dbc26017d1727f48d54d06f1ae310b886906e6",
+  "accepted_r0_manifest_sha256": "799940726fe36267aa4c20e5dd436a368ab14e041bee8e2da5cdbb286e2ae94c",
+  "accepted_r0_zip_sha256": "bb1c3cdd4bfbe7cdfa42220fa873b0fe510ca6724c059e87c04e9491bb3e70ad",
+  "candidate_run_id": "md-gateway-20261127-r1",
+  "original_result": "HOLD_OR_PARTIAL_UNCHANGED",
+  "native_hook_qualified": false,
+  "installed": false,
+  "armed": false,
+  "operator_execution_authorized": false
+}

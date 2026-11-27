@@ -1,5 +1,11 @@
 # FINAM MD-only: Git and operational checkpoint, 27 November 2026
 
+Update after completion: original result is **HOLD_OR_PARTIAL**, not accepted.
+Data/rotation and identity-bound journal STOP are observed, but the strict exit
+witness failed after manager GC. See [the focused result/correction](finam-md-exit-witness-r1-20261127.md).
+The startup-time PENDING observations below are retained as history, not rewritten
+into a successful result. The R1 correction has not been installed or activated.
+
 ## Accepted identities
 
 - Source: `bb6ccc96690e09d50897a2a55ccd4b36feaece3d` (source/release ACCEPT retained).

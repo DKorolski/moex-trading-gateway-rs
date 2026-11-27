@@ -1,5 +1,14 @@
 # FINAM MD gateway: versioned execution sources
 
+`20261127-exit-witness-r1/` is a separate **unaccepted source correction** for
+post-STOP manager garbage collection. It preserves the R0 snapshot below and
+requires source review/native qualification before any future deployment.
+See [R1 scope and tests](../../docs/stage-8/finam-md-exit-witness-r1-20261127.md).
+
+```sh
+python3 -B -m unittest discover -s deploy/finam-md-gateway/20261127-exit-witness-r1 -p 'test_*.py' -v
+```
+
 `20261127-start-on-ready/` retains the 20 text source/configuration files from
 the accepted **27-Nov-2026** MD-only execution package. `ACCEPTED_PACKAGE.json`
 records the original ZIP, manifest, production ELF and per-file hashes. The

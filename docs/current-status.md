@@ -1,6 +1,23 @@
 # Current status — FINAM migration / ALOR parity
 
-## MD-only checkpoint — 2026-11-27
+## MD-only result and exit-evidence correction — 2026-11-27
+
+The R0 bounded run completed with original status **HOLD_OR_PARTIAL**. Data and
+identity-bound journals show stable three-instrument delivery/auth rotation and
+normal STOP before H, but post-STOP manager snapshots lost historical exit fields.
+The strict proof failed and old analysis consequently reported misleading zero
+observed-bar counts. Raw result/evidence and the installed R0 are unchanged.
+
+A separate [exit-witness R1 source correction](stage-8/finam-md-exit-witness-r1-20261127.md)
+adds root/cap0 ExecStopPost recording and binds it to independent pre-H subtree
+proof. It keeps unknown exit bounds distinct from zero market data. Candidate
+95/95 and accepted R0 76/76 offline tests PASS, ten unit syntax checks and a local
+Linux cap0 filesystem probe PASS. Native hook lifecycle/source review are pending;
+this is not an execution package, deployment or acceptance. No new VPS/FINAM call,
+restart, Rust/ELF/strategy/CI change, push or main merge in this correction.
+Main still requires reconciliation of the pre-existing authority drift.
+
+## Historical MD startup checkpoint — 2026-11-27 10:38 MSK
 
 Accepted source/release: `bb6ccc96690e09d50897a2a55ccd4b36feaece3d`.
 The exact 27-Nov start-on-ready execution package is independently ACCEPTED and,
