@@ -1,0 +1,42 @@
+{
+  "schema": "finam.md.versioned-execution-source.v1",
+  "run_id": "md-gateway-20261127-r0",
+  "source_commit": "bb6ccc96690e09d50897a2a55ccd4b36feaece3d",
+  "release_elf_sha256": "4f02d2ebdfcb5c86190af1e445dbc26017d1727f48d54d06f1ae310b886906e6",
+  "accepted_zip": "FINAM_MD_GATEWAY_START_ON_READY_EXECUTION_20261127_R0.zip",
+  "zip_sha256": "bb1c3cdd4bfbe7cdfa42220fa873b0fe510ca6724c059e87c04e9491bb3e70ad",
+  "manifest_sha256": "799940726fe36267aa4c20e5dd436a368ab14e041bee8e2da5cdbb286e2ae94c",
+  "deployment_authority": false,
+  "requires_exact_external_package": true,
+  "omitted": [
+    "ELF",
+    "MANIFEST.json",
+    "unit-previews",
+    "raw evidence",
+    "VPS snapshots",
+    "references",
+    "credentials"
+  ],
+  "files": {
+    "protected_probe.py": "d24f4763a1448630e152aac14684a6781c1f9eb7b3316839d629f6ccf59453e8",
+    "analysis.py": "dbd54a86e591caa0b0af225a977108faa24427f97b5f1ef47b0beadbcd22de8d",
+    "auth_calendar.py": "a7b80ca7c5ba95cc1bf55e031bb805a9795034a39dc7e9aa217a3a274efb0c5a",
+    "authorization.example.json": "f657dbaae154a0f62cbb39f973383d3494922e9e165a68b7e40d8c1eebc4ffc7",
+    "clock_probe.py": "98fd5387140af9d5dc76fe230ceb33d8cb114fc8b7b31be133207cf77b48a138",
+    "collect_result.py": "0258fbcef48a50447bc3bd7488daa7b20abe62d88472f600426d21c711f60737",
+    "common.py": "5ee77325c0733bd56f4c0958444afbb255352e0a8f42e2e8c2d07551a8eaf07f",
+    "containment.py": "6e0a3709f58a3bf9eb1762c5e9ab8691f24babd79cdbf6d5c0d7367b9cd73b82",
+    "contract.json": "9b58525b3cf599d8d3a1b05352f5666ad0a375dce7d297573d0f3a3af7b4418f",
+    "md_operator.py": "197be1c356c770fbf231a5f049ddeadd268c621899eec7087dab02a12d5fc32d",
+    "readiness.py": "9bff968e6834233674f27f18f0645636f808519b163a71c514443df24f7e52fd",
+    "recovery_observation.py": "cbd1dcb92b825cdae82b3fbf05e5fca5bb8204b4c28ba8f2c200342645500886",
+    "redis_io.py": "d1ad9c532981ba151fc17cc455e4171060eaf3c2d5a8f7345a9720159cebfb90",
+    "service_gate.py": "26d268be6ebc13a51301432d069f387d7975588ef36568986823233c50c9d428",
+    "test_execution.py": "74ee101a647bff14983b2c97b7b495b9a09cca688e2c9d4d37a7f2f75d3050ff",
+    "test_r1.py": "57f70cbba83349ad69eecb779b17a3c1d50d4c0078f8647c50149f2a73a03e44",
+    "test_ready.py": "96e2cf9f680ffb0be196d325cb26e72c797ecf54ef60a2ddaca106a80d3f1c84",
+    "units.py": "3aacf08e0b2ac93ccf8426e8b0c3006f8a301283966624248dd28f97668f9089",
+    "verify_package.py": "32c77a87287226d6cdeee6cd98b1c0d9dbd776a4f4db1f595acb86918f5ae908",
+    "README_RU.txt": "0f9d5008d71ad8d861ac4e6d9c82916ae1c6a2a9ea484b53e1b054ed77219ed9"
+  }
+}
