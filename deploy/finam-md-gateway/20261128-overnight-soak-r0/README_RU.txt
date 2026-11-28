@@ -126,3 +126,28 @@ snapshot child до observed_mono_us, снятого ПЕРЕД финальны
 Он НЕ включает последующие parent fsync/trusted reread. Их успешность отдельно
 подтверждена snapshot_saved=true, receipt/readback и проверкой absolute budget.
 Native ACCEPT и все исходные evidence/артефакты 0d8f6bf0 не переписываются.
+
+Коррекция EXE-CALENDAR-1 / EXE-TELEMETRY-1 после EXECUTION HOLD 28.11.2026
+FINAM positive Schedule недостаточен: MOEX официально отменила production торги
+28-29 ноября и предупредила о тестовых данных (https://www.moex.com/n106295,
+https://www.moex.com/n106303). Старый ZIP остаётся неизменённым DO NOT ARM.
+official_calendar.py проверяет pinned structured declaration (URL/publication/
+verification time/market scope/excluded dates); raw HTML не выдаётся за сохранённый.
+Нет scraping/HTTP в start path. Обходной допуск по broker Schedule запрещён.
+Veto действует до authority/provider/mutations в direct install/arm/prepare и
+operator_chain. STOP/emergency/finish остаются доступны, veto их не блокирует.
+Математические timing()/phase_plan() сами по себе не являются calendar admission.
+30 ноября — лишь условный кандидат: declaration.resumption=PENDING, поэтому
+install/arm закрыты даже при выставленных внешних approval flags. Подтверждение
+MOEX, отсутствие новых запретов и реальная production availability проверяются
+30 ноября; новые receipt/hash требуют финального exact package/review/authority.
+Нельзя автоматически ждать другой даты, править raw Schedule либо загружать
+тестовые бары 28-29 ноября в production/shadow seed. Старые контуры не меняем.
+
+AOF telemetry использует bounded os.scandir + metadata, не подавляющий denial
+rglob. Нет доступа/каталог пропал/scan cap/особый file type => null/scan_complete
+false; только доступный полностью пустой каталог даёт доказанный0. Redis0700,
+UID/GID, observer cap0/NNP1 и unit privileges не расширяются. Никакого чтения
+AOF contents или owner-size helper не добавлено. Реальная local Linux cap0
+regression воспроизводит старый false0 на17-byte fixture, новый результат unknown;
+это не VPS/systemd/native qualification. Provider/production/Rust не изменены.

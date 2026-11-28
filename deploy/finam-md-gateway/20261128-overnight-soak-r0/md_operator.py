@@ -2,6 +2,9 @@
 import grp, platform, pwd, secrets, shutil
 from common import *
 from units import controllers, services, verify_guards
+def require_official_calendar(c,at):
+    from official_calendar import require_allowed
+    return require_allowed(c,at,B)
 
 def host(c):
     need(platform.system()=='Linux' and platform.machine()=='x86_64' and Path('/sys/fs/cgroup/cgroup.controllers').is_file(),'HOST_ABI')
@@ -91,7 +94,8 @@ def start_own(role,t):
         raise
     finally:revoke(role)
 def install():
-    pin=authority();c=contract();need(B!=INSTALL,'STAGING_INSTALL_ONLY');date_admission(c,now());host(c);same_protected()
+    c=contract();require_official_calendar(c,now())
+    pin=authority();need(B!=INSTALL,'STAGING_INSTALL_ONLY');date_admission(c,now());host(c);same_protected()
     for p in [INSTALL,DATA,TMP]:need(not p.exists(),'NEW_PATH_REQUIRED')
     need(not list(Path('/etc/systemd/system').glob('finam-'+RUN+'-*')),'NEW_UNITS_REQUIRED')
     for p in [INSTALL.parent,DATA.parent,TMP.parent]:mkdir(p,existing=True)
@@ -152,7 +156,8 @@ def prepare_inputs(c):
 
 def arm():
     from readiness import phase_plan,validate_ready
-    need(B==INSTALL,'INSTALLED_PATH_REQUIRED');pin=authority(True);c=contract();date_admission(c,now())
+    need(B==INSTALL,'INSTALLED_PATH_REQUIRED');c=contract();require_official_calendar(c,now())
+    pin=authority(True);date_admission(c,now())
     need(load(DATA/'installation.json')['manifest_sha256']==pin,'INSTALLATION_PIN')
     need(not (DATA/'timing.json').exists() and not TMP.exists(),'NO_REARM_OR_ADOPTION')
     save(DATA/'arm-attempt.json',dict(run_id=RUN,at_ms=now(),maximum_attempts=1))
@@ -179,7 +184,8 @@ def arm():
 
 def prepare():
     from readiness import check_local_ready
-    need(B==INSTALL,'INSTALLED_PATH_REQUIRED');authority(True);c=contract();t=load(DATA/'timing.json')
+    need(B==INSTALL,'INSTALLED_PATH_REQUIRED');c=contract();require_official_calendar(c,now())
+    authority(True);t=load(DATA/'timing.json')
     need(t['prepare_ms']<=now()<t['start_ms'],'PREPARATION_WINDOW')
     save(DATA/'attempt.json',dict(run_id=RUN,at_ms=now(),maximum_attempts=1))
     # No HTTP/auth/Schedule/NTP or full protected-host probe inside short window.

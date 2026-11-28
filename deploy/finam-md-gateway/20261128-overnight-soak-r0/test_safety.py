@@ -67,7 +67,7 @@ class Safety(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)
             with patch.object(op,'B',root),patch.object(op,'INSTALL',root),patch.object(op,'DATA',root),patch.object(op,'TMP',root/'absent'),\
-                 patch.object(op,'authority',return_value='pin'),patch.object(op,'contract',return_value=self.c),patch.object(op,'load',return_value=dict(manifest_sha256='pin')),\
+                 patch.object(op,'require_official_calendar'),patch.object(op,'authority',return_value='pin'),patch.object(op,'contract',return_value=self.c),patch.object(op,'load',return_value=dict(manifest_sha256='pin')),\
                  patch.object(op,'save'),patch.object(op,'state',return_value=dict(ExecMainPID='0')),patch.object(op,'terminal',return_value=True),\
                  patch.object(op,'prepare_inputs',side_effect=prepare),patch.object(op,'timing',side_effect=freeze),patch.object(op,'now',side_effect=lambda:clock[0]),\
                  patch.object(op,'cmd',side_effect=command),patch.object(op,'verify_guards',return_value={}),patch.object(readiness,'check_local_ready'),\
@@ -79,7 +79,7 @@ class Safety(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)
             with patch.object(op,'B',root),patch.object(op,'INSTALL',root),patch.object(op,'DATA',root),patch.object(op,'TMP',root/'absent'),\
-                 patch.object(op,'authority',return_value='pin'),patch.object(op,'contract',return_value=self.c),patch.object(op,'load',return_value=dict(manifest_sha256='pin')),\
+                 patch.object(op,'require_official_calendar'),patch.object(op,'authority',return_value='pin'),patch.object(op,'contract',return_value=self.c),patch.object(op,'load',return_value=dict(manifest_sha256='pin')),\
                  patch.object(op,'now',return_value=self.t['created_at_ms']),patch.object(op,'save',side_effect=FileExistsError),\
                  patch.object(op,'prepare_inputs') as provider,patch.object(op,'cmd') as command:
                 with self.assertRaises(FileExistsError):op.arm()

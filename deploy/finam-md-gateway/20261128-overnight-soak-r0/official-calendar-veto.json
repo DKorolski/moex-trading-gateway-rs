@@ -1,0 +1,57 @@
+{
+  "schema": "finam.md.official-calendar-veto.v1",
+  "market_scope": "MOEX_DERIVATIVES",
+  "timezone": "Europe/Moscow",
+  "evidence_kind": "Manually verified structured primary-source facts; not raw HTTP receipts or archived HTML. This JSON is pinned by the execution manifest and contract.",
+  "notices": [
+    {
+      "url": "https://www.moex.com/n103931",
+      "published_at": "2026-09-04T11:00:00+03:00",
+      "checked_at": "2026-11-28T11:32:27Z",
+      "market_scope": "MOEX_DERIVATIVES",
+      "forbidden_production_dates": ["2026-11-28", "2026-11-29"],
+      "summary": "Weekend trading was moved from 28-29 November to 5-6 December for trading-system release work."
+    },
+    {
+      "url": "https://www.moex.com/n106295",
+      "published_at": "2026-11-24T12:11:00+03:00",
+      "checked_at": "2026-11-28T11:32:27Z",
+      "market_scope": "MOEX_DERIVATIVES",
+      "forbidden_production_dates": ["2026-11-28", "2026-11-29"],
+      "summary": "MOEX reconfirmed cancellation of weekend production sessions and warned that connected gateways could receive test data."
+    },
+    {
+      "url": "https://www.moex.com/n106303",
+      "published_at": "2026-11-24T15:40:00+03:00",
+      "checked_at": "2026-11-28T11:32:27Z",
+      "market_scope": "MOEX_DERIVATIVES",
+      "forbidden_production_dates": ["2026-11-28", "2026-11-29"],
+      "summary": "Production-infrastructure release testing is scheduled for 28 November; Spectra 9.12 deployment is planned for 30 November. A plan is not confirmation of resumption."
+    },
+    {
+      "url": "https://www.moex.com/n104837",
+      "published_at": "2026-10-05T15:59:00+03:00",
+      "checked_at": "2026-11-28T11:32:27Z",
+      "market_scope": "MOEX_DERIVATIVES",
+      "forbidden_production_dates": ["2026-11-28", "2026-11-29"],
+      "summary": "The November schedule excludes 28-29 November; other working days follow the regular timetable, subject to newer notices."
+    },
+    {
+      "url": "https://www.moex.com/n105719",
+      "published_at": "2026-11-03T17:56:00+03:00",
+      "checked_at": "2026-11-28T11:32:27Z",
+      "market_scope": "MOEX_DERIVATIVES",
+      "forbidden_production_dates": ["2026-11-28", "2026-11-29", "2026-12-31"],
+      "summary": "The December schedule lists ordinary working days as regular sessions; it is not a post-release operational confirmation."
+    }
+  ],
+  "production_resumption": {
+    "status": "PENDING_CONFIRMATION_ON_2026-11-30",
+    "checked_at": null,
+    "production_available_at": null,
+    "official_evidence_url": null,
+    "valid_until": null,
+    "market_scope": "MOEX_DERIVATIVES",
+    "covered_dates": ["2026-11-30", "2026-12-01"]
+  }
+}
