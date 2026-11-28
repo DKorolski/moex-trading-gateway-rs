@@ -41,3 +41,14 @@ def stages(rows,ws):
         reconnect='RECOVERY_OBSERVED' if recovered else 'LOSS_WITHOUT_CONFIRMED_RECOVERY' if exercised else 'NOT_EXERCISED',
         reconnect_observed=recovered,recovered_cycles=sum(c['recovered'] for c in cycles),
         failed_attempts=sum(s['attempt'] and not s['recovered'] for s in attempts),recovery_cycles=cycles)
+
+def unavailable_inventory_stages(rows):
+    """Preserve log milestones, but do not turn missing readback into failure."""
+    value=stages(rows,[])
+    if value['transport_loss']=='OBSERVED':
+        value.update(canonical_progress_after_loss='UNPROVEN_SNAPSHOT_UNAVAILABLE',
+            reconnect='UNPROVEN_SNAPSHOT_UNAVAILABLE',reconnect_observed=None,recovered_cycles=None,failed_attempts=None)
+        for cycle in value['recovery_cycles']:
+            cycle.update(canonical_progress=None,recovered=None)
+            for attempt in cycle['attempts']:attempt.update(canonical_progress=None,recovered=None)
+    return value

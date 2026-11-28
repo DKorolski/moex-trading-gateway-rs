@@ -1,7 +1,7 @@
 """Conservative result summary. Raw evidence remains primary; no live/model credit."""
 from collections import Counter
 from common import *
-from recovery_observation import stages
+from recovery_observation import stages,unavailable_inventory_stages
 def parse_logs(raw):
     events=[]
     for line in raw.splitlines():
@@ -98,9 +98,13 @@ def summarize(data,t,states,closed,protected_equal):
         if int(s['ExecMainPID'])==0:issues.append(role.upper()+'_NOT_STARTED')
         if not 0<int(s['ExecMainExitTimestampMonotonic'])<=deadline:issues.append(role.upper()+'_EXIT_DEADLINE_NOT_PROVEN')
         if s['Result']!='success' or s['ExecMainCode']!='1' or s['ExecMainStatus']!='0':issues.append(role.upper()+'_NONZERO_OR_FORCED_EXIT')
-    streams={}
-    if not (data/'redis-after-md-stop.json').exists():issues.append('FINAL_REDIS_SNAPSHOT_UNAVAILABLE')
-    else:streams=load(data/'redis-after-md-stop.json')['streams']
+    streams={};snapshot_available=False
+    try:
+        snapshot=load(data/'redis-after-md-stop.json')
+        need(isinstance(snapshot,dict) and isinstance(snapshot.get('streams'),dict)
+            and type(snapshot.get('captured_at_ms')) is int,'SNAPSHOT_UNAVAILABLE')
+        streams=snapshot['streams'];snapshot_available=True
+    except Exception:issues+=['FINAL_REDIS_SNAPSHOT_UNAVAILABLE','SNAPSHOT_UNAVAILABLE']
     launch=load(data/'start-md.json') if (data/'start-md.json').exists() else {}
     actual_start=launch.get('at_ms');start_state=launch.get('state',{});pid=int(start_state.get('ExecMainPID','0'))
     if not launch.get('qualification_eligible') or actual_start is None or not t['start_ms']<=actual_start<t['start_before_ms']:
@@ -147,6 +151,13 @@ def summarize(data,t,states,closed,protected_equal):
             **stages(rows,ws),forced_reconnect_performed=False,
             publication_clocks=[r['details'] for r in rows if r['event']=='BAR_PUBLISHED'],
             m1_observed_qualification=healthy,m10_hold=bool(m10_holds))
+        if not snapshot_available:
+            # Missing/corrupt evidence is unknown, not observed zero. Keep
+            # lifecycle/auth/exit facts; it still cannot establish MD credit.
+            for key in ['m1_ws_retained','m1_ws_observed','m1_ws_boundary_or_context','m1_rest_context',
+                        'm10_slots','m10_empty_slots','m10_ws_after_start','m10_timely_rest','m10_timely_empty','m10_before_start_context']:
+                lanes[i][key]=None
+            lanes[i].update(unavailable_inventory_stages(rows))
     from soak_analysis import evaluate
     phases=evaluate(data,t,events,streams,actual_start,actual_end)
     issues+=phases['issues']

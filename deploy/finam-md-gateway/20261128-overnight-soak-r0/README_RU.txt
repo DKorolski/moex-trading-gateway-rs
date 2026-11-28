@@ -110,3 +110,19 @@ phase taxonomy считает overlap и отдельно mixed/fully-contained,
 rename, до/после worker receipt, до exit0 и при неуспехе parent completion record.
 Локальные filesystem/fork tests используют dummy data и mocked root ownership;
 они НЕ закрывают native Linux/systemd qualification из независимого review.
+
+Диагностическое дополнение после NATIVE ACCEPT 0d8f6bf0 (28.11.2026)
+При отсутствующем/нечитаемом snapshot: SNAPSHOT_UNAVAILABLE и null вместо
+inventory-dependent счётчиков/phase fields; это неизвестные данные, не observed0.
+Lifecycle/auth/exit/containment facts сохраняются. Recovery log milestones видны,
+но retained canonical progress без snapshot не засчитывается и не объявляется
+доказанным провалом. Итог остаётся HOLD_OR_PARTIAL/export_complete=false.
+Readable, но unsealed snapshot по-прежнему доступен для diagnostics без full credit.
+Дополнение не меняет STOP/transport/recovery policy, Rust/ELF или budgets.
+Missing/corrupt fixture и paired replay достаточны; новый native round не нужен.
+
+Уточнение замера принятой native-квалификации: 2032.229ms — интервал от запуска
+snapshot child до observed_mono_us, снятого ПЕРЕД финальным parent receipt record.
+Он НЕ включает последующие parent fsync/trusted reread. Их успешность отдельно
+подтверждена snapshot_saved=true, receipt/readback и проверкой absolute budget.
+Native ACCEPT и все исходные evidence/артефакты 0d8f6bf0 не переписываются.

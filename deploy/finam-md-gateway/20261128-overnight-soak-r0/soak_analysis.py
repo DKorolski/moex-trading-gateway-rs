@@ -3,7 +3,7 @@ from collections import Counter
 from decimal import Decimal
 from common import *
 from readiness import day_start,whole_second
-from recovery_observation import stages
+from recovery_observation import stages,unavailable_inventory_stages
 
 def wire(value):return json.dumps(value,separators=(',',':'),ensure_ascii=False,allow_nan=False).encode()
 def digest(value):return sha(wire(value))
@@ -209,9 +209,12 @@ def phase_taxonomy(phases,ws):
     return result
 
 def evaluate(data,t,events,streams,start,end):
-    issues=[];lanes={};complete=False;export_proof=None;export_error=None
+    issues=[];lanes={};complete=False;export_proof=None;export_error=None;snap=None
     try:
-        raw=(Path(data)/'redis-after-md-stop.json').read_bytes();snap=decode(raw);stop=load(Path(data)/'stop.json')
+        raw=(Path(data)/'redis-after-md-stop.json').read_bytes();value=decode(raw)
+        need(isinstance(value,dict) and isinstance(value.get('streams'),dict)
+            and type(value.get('captured_at_ms')) is int,'SNAPSHOT_UNAVAILABLE')
+        snap=value;stop=load(Path(data)/'stop.json')
         export_proof=export_completion(data,t,stop,snap,raw)
         need(snap['pagination_complete'] is True and snap['truncated'] is False,'EXPORT_INCOMPLETE_PAGE')
         expected={'finam_md_v1:'+RUN+':'+lane+':'+suffix for lane in ['imoexf','usdrubf','riz6'] for suffix in ['m1','m10','sessions']}
@@ -222,6 +225,7 @@ def evaluate(data,t,events,streams,start,end):
         complete=True
     except Exception as e:export_error=str(e) if isinstance(e,Hold) else type(e).__name__
     if not complete:issues.append('PUBLIC_EXPORT_INCOMPLETE_OR_UNSEALED')
+    if snap is None:issues.append('SNAPSHOT_UNAVAILABLE')
     try:
         plan=load(Path(data)/'trading-window.json')
         need(plan['schema']=='finam.md.overnight-phase-plan.v1' and plan['run_id']==RUN
@@ -231,6 +235,13 @@ def evaluate(data,t,events,streams,start,end):
     for lane in ['imoexf','usdrubf','riz6']:
         out=dict(status='PARTIAL',issues=[],expected_phases=plan['lanes'].get(lane,{}).get('phases',[]))
         try:
+            if snap is None:
+                out.update(terminal_rest_eod=None,next_open_ws_m1=None,next_open_m10=None,eod_days=None,plan_days=None,
+                    next_day_accounting=None,post_open_observation=None,phase_inventory=None,m10_source_mix=None,
+                    revisions_vs_retained_m1=None,resource_info=None,missing_active_m1_not_assumed_zero=True,
+                    auth_generations=sorted({r['details']['auth_generation'] for r in events if r['instrument']==lane and r['event']=='AUTH_READY'}),
+                    recovery=unavailable_inventory_stages([r for r in events if r['instrument']==lane]))
+                raise Hold('SNAPSHOT_UNAVAILABLE')
             p=plan['lanes'][lane];m1,slots,plans,eods=inventory(streams,lane)
             need(start is not None and end is not None,'OBSERVED_INTERVAL_UNPROVEN')
             ws=[r for r in m1 if r['source']=='ws_observed' and start<=r['open_ms']<r['close_ms']<=end
