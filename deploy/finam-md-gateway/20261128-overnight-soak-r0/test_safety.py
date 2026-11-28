@@ -89,7 +89,7 @@ class Recovery(unittest.TestCase):
     def rows(self,events):
         return [dict(sequence=n+1,event=e,connection_generation=1 if e=='TRANSPORT_LOST' else 2,at_ms=2000+n*100,timeframe_seconds=60,
             details=dict(last_open_ms=0,confirmed_at_ms=2000+n*100)) for n,e in enumerate(events)]
-    def ws(self,g=2):return [dict(open_ms=0,connection_generation=g,finalized_at_ms=1000)]
+    def ws(self,g=2):return [dict(open_ms=0,source='ws_observed',connection_generation=g,received_at_ms=2050,finalized_at_ms=2100)]
     def chain(self):return ['TRANSPORT_LOST','WS_CONNECTING','BARS_SUBSCRIPTION_BOUND','RESYNC_COMPLETED','READY','BAR_PUBLISHED']
     def test_no_loss_not_exercised(self):self.assertEqual(recovery.stages([],[])['reconnect'],'NOT_EXERCISED')
     def test_complete_ordered_lineage_required(self):

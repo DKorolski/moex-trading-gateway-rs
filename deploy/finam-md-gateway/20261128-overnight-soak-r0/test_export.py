@@ -60,7 +60,8 @@ class StopIndependence(unittest.TestCase):
         def export(*a):
             if slow_export:time.sleep(5)
         with tempfile.TemporaryDirectory() as d,patch.object(containment,'one_role',side_effect=role),patch.object(containment,'lanes',side_effect=md),\
-            patch.object(containment,'_snapshot',side_effect=export),patch.object(containment,'record',return_value=True):
+            patch.object(containment,'_snapshot',side_effect=export),patch.object(containment,'record',return_value=True),\
+            patch.object(containment,'seal_export_completion',return_value=True):
             result=containment.normal_stop(SimpleNamespace(DATA=Path(d)),t,end,Path(d))
         name,at=seen.get(timeout=1);seen.close();seen.join_thread()
         self.assertEqual(name,'redis');self.assertLess(abs(at-dispatch),.3);self.assertTrue(result['redis']['contained'])

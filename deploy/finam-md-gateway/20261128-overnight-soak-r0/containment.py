@@ -100,17 +100,47 @@ def _snapshot(target,witness):
         path=Path(target);pending=path.with_name(path.name+'.pending-'+uuid.uuid4().hex)
         value=public_snapshot();value['writer_stop_witness_sha256']=sha(enc(witness))
         need(value['captured_at_ms']>=witness['observed_at_ms'],'SNAPSHOT_BEFORE_WRITER_STOP')
-        save(pending,value);need(not path.exists(),'SNAPSHOT_ALREADY_PRESENT');pending.rename(path)
+        raw=enc(value)
+        save(pending,raw);need(not path.exists(),'SNAPSHOT_ALREADY_PRESENT');pending.rename(path)
         fd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
         try:os.fsync(fd)
         finally:os.close(fd)
+        # This describes durable DATA, not successful worker completion. Only
+        # the parent can attest exit0 after join and seal the final receipt.
+        save(path.parent/'snapshot-worker.json',dict(schema='finam.md.export-worker.v1',run_id=RUN,
+            worker_pid=os.getpid(),snapshot_name=path.name,snapshot_sha256=sha(raw),snapshot_bytes=len(raw),
+            writer_stop_witness_sha256=sha(enc(witness)),snapshot_durable_mono_us=time.monotonic_ns()//1000,
+            snapshot_durable_at_ms=now()))
     except Exception:raise SystemExit(1)
+
+def seal_export_completion(api,end,witness,pid,started):
+    raw=trusted(api.DATA/'snapshot-worker.json');worker=decode(raw)
+    t=api.load(api.DATA/'stop-policy.json')['timing']
+    dispatch=(t['redis_stop_ms']-t['wall_mono_offset_ms'])*1000
+    observed=time.monotonic_ns()//1000;limit=int(end*1000000)
+    need(t['run_id']==RUN and worker['schema']=='finam.md.export-worker.v1' and worker['run_id']==RUN
+        and worker['worker_pid']==pid and worker['snapshot_name']=='redis-after-md-stop.json'
+        and worker['writer_stop_witness_sha256']==sha(enc(witness)),'EXPORT_WORKER_IDENTITY')
+    need(started<=worker['snapshot_durable_mono_us']<=observed<=limit<dispatch
+        and 0<limit-started<=12000000,'EXPORT_COMPLETION_TOO_LATE')
+    receipt=dict(schema='finam.md.export-completion.v1',run_id=RUN,boot_id=t['boot_id'],timing_sha256=sha(enc(t)),
+        snapshot_name=worker['snapshot_name'],snapshot_sha256=worker['snapshot_sha256'],snapshot_bytes=worker['snapshot_bytes'],
+        writer_stop_witness_sha256=worker['writer_stop_witness_sha256'],worker_receipt_sha256=sha(raw),
+        worker_pid=pid,worker_exit_code=0,worker_joined=True,started_mono_us=started,observed_mono_us=observed,observed_at_ms=now(),
+        budget_end_mono_us=limit,redis_dispatch_mono_us=dispatch)
+    path=api.DATA/'snapshot-completion.json'
+    if not record(path,receipt,end):return False
+    # Lost/failed fsync/record, timeout after rename, or late parent completion
+    # never gets snapshot_saved=True, even if either file is already visible.
+    return trusted(path)==enc(receipt) and time.monotonic()<=end
 def snapshot_bounded(api,end,witness):
+    started=time.monotonic_ns()//1000
     child=mp.get_context('fork').Process(target=_snapshot,args=(str(api.DATA/'redis-after-md-stop.json'),witness));child.start()
     child.join(max(0,min(12,end-time.monotonic())))
     if child.is_alive():child.terminate();child.join(.01)
     if child.is_alive():child.kill();child.join(.01)
-    return child.exitcode==0
+    if child.exitcode!=0 or time.monotonic()>end:return False
+    return seal_export_completion(api,end,witness,child.pid,started)
 def _redis_at(api,dispatch,end,directory,pipe):
     # Already forked before MD STOP/export. No exporter completion dependency.
     while time.monotonic()<dispatch:time.sleep(max(0,min(.05,dispatch-time.monotonic())))

@@ -69,6 +69,12 @@ def plan_check(plan,lane):
         if a<=cursor<b:cursor=b
     need(cursor>=plan['labels'][-1]+600000,'PLAN_CALENDAR_GAP')
 
+def active_overlap(plan,opened,closed):
+    schedule=decode(plan['calendar']['raw_body'])
+    return any(s['type'] not in ('CLOSED','CLEARING')
+        and whole_second(s['interval']['start_time'])<closed and whole_second(s['interval']['end_time'])>opened
+        for s in schedule['sessions'])
+
 def slot_check(slot,plan,lane):
     need(slot['schema']=='finam.md.m10-slot.v2' and slot['instrument']==lane
         and slot['day_start_ms']==plan['day_start_ms'] and slot['plan_sha256']==digest(plan)
@@ -79,6 +85,7 @@ def slot_check(slot,plan,lane):
         validate_m1(row,lane)
         need(last<row['open_ms'] and slot['open_ms']<=row['open_ms']<slot['close_ms']
             and row['candidate_at_ms']<=slot['checked_at_ms'],'SLOT_MINUTES')
+        need(active_overlap(plan,row['open_ms'],row['close_ms']),'SLOT_M1_NOT_ACTIVE')
         last=row['open_ms'];bitmap|=1<<((last-slot['open_ms'])//60000)
     need(bitmap==slot['minute_bitmap'],'SLOT_BITMAP')
     bar=slot['bar'];need((bar is None)==(not rows),'SLOT_EMPTY')
@@ -152,19 +159,68 @@ def inventory(streams,lane):
         need(marker==dict(plan=fp,count=len(tail),tail=tail[-1][0],chain=chain),'FRONTIER_CHAIN')
     return [v for _,_,v in m1],[v for _,_,v in slots],list(plans.values()),eods
 
+def export_completion(data,t,stop,snap,raw):
+    data=Path(data);md=stop['roles']['md'];witness=md['witness']
+    need(md.get('snapshot_saved') is True and not md.get('export_error'),'EXPORT_WORKER_NOT_SUCCESSFUL')
+    marker=data/'snapshot-HOLD.json'
+    need(not marker.exists() and not marker.is_symlink(),'EXPORT_HOLD_PRESENT')
+    worker_raw=(data/'snapshot-worker.json').read_bytes();worker=decode(worker_raw)
+    completion=load(data/'snapshot-completion.json');wh=sha(enc(witness))
+    need(worker['schema']=='finam.md.export-worker.v1' and completion['schema']=='finam.md.export-completion.v1'
+        and worker['run_id']==completion['run_id']==t['run_id']==RUN
+        and completion['boot_id']==t['boot_id'] and completion['timing_sha256']==sha(enc(t)),'EXPORT_COMPLETION_IDENTITY')
+    need(worker['snapshot_name']==completion['snapshot_name']=='redis-after-md-stop.json'
+        and worker['snapshot_sha256']==completion['snapshot_sha256']==sha(raw)
+        and worker['snapshot_bytes']==completion['snapshot_bytes']==len(raw)
+        and worker['writer_stop_witness_sha256']==completion['writer_stop_witness_sha256']==snap['writer_stop_witness_sha256']==wh
+        and completion['worker_receipt_sha256']==sha(worker_raw),'EXPORT_COMPLETION_HASH')
+    need(type(worker['worker_pid']) is int and worker['worker_pid']>0 and completion['worker_pid']==worker['worker_pid']
+        and type(completion['worker_exit_code']) is int and completion['worker_exit_code']==0
+        and completion['worker_joined'] is True,'EXPORT_COMPLETION_EXIT')
+    dispatch=(t['redis_stop_ms']-t['wall_mono_offset_ms'])*1000
+    need(completion['redis_dispatch_mono_us']==dispatch
+        and completion['started_mono_us']<=worker['snapshot_durable_mono_us']<=completion['observed_mono_us']<=completion['budget_end_mono_us']<dispatch
+        and 0<completion['budget_end_mono_us']-completion['started_mono_us']<=12000000,'EXPORT_COMPLETION_TIME')
+    for item,wall,mono in [(worker,'snapshot_durable_at_ms','snapshot_durable_mono_us'),(completion,'observed_at_ms','observed_mono_us')]:
+        need(abs(item[wall]-item[mono]//1000-t['wall_mono_offset_ms'])<=100,'EXPORT_COMPLETION_CLOCK')
+    need(witness['observed_at_ms']<=snap['captured_at_ms']<=worker['snapshot_durable_at_ms']<=completion['observed_at_ms'],'EXPORT_COMPLETION_ORDER')
+    return dict(snapshot_sha256=completion['snapshot_sha256'],worker_pid=completion['worker_pid'],worker_exit_code=0,
+        completed_before_redis_dispatch=True,observed_at_ms=completion['observed_at_ms'])
+
+def due_inventory(plan,slots,cutoff):
+    # Same earliest admissible close+1s as the accepted Rust projection, not a
+    # model latency SLA. Later checked_at is fine if retained before the cutoff.
+    due=[label for label in plan['labels'] if label+601000<=cutoff]
+    kept={s['open_ms']:s for s in slots if s['plan_sha256']==digest(plan) and s['checked_at_ms']<=cutoff}
+    accounted=[label for label in due if label in kept]
+    return dict(cutoff_ms=cutoff,close_admission_delay_ms=1000,due_labels=due,accounted_labels=accounted,
+        missing_labels=[label for label in due if label not in kept],
+        nonempty=sum(kept[label]['bar'] is not None for label in accounted),
+        rest_confirmed_empty=sum(kept[label]['bar'] is None and kept[label]['proof']['kind']=='rest' for label in accounted))
+
+def phase_taxonomy(phases,ws):
+    result=[]
+    for phase in phases:
+        overlap=[r for r in ws if phase['start_ms']<r['close_ms'] and phase['end_ms']>r['open_ms']]
+        full=[r for r in overlap if phase['start_ms']<=r['open_ms'] and r['close_ms']<=phase['end_ms']]
+        result.append(dict(**phase,observed_ws_m1=len(overlap),fully_contained_ws_m1=len(full),
+            mixed_boundary_ws_m1=len(overlap)-len(full),minute_counting='POSITIVE_OVERLAP_NON_ADDITIVE',
+            classification='EXPECTED_QUIET_FROM_SCHEDULE_NOT_NO_TRADE_PROOF' if phase['kind']=='quiet' else 'ACTIVE_SPARSE_NO_SYNTHETIC_MINUTES'))
+    return result
+
 def evaluate(data,t,events,streams,start,end):
-    issues=[];lanes={};complete=False
+    issues=[];lanes={};complete=False;export_proof=None;export_error=None
     try:
-        snap=load(Path(data)/'redis-after-md-stop.json');stop=load(Path(data)/'stop.json')
-        complete=(snap['pagination_complete'] is True and snap['truncated'] is False
-            and snap['writer_stop_witness_sha256']==sha(enc(stop['roles']['md']['witness']))
-            and snap['captured_at_ms']>=stop['roles']['md']['witness']['observed_at_ms'])
+        raw=(Path(data)/'redis-after-md-stop.json').read_bytes();snap=decode(raw);stop=load(Path(data)/'stop.json')
+        export_proof=export_completion(data,t,stop,snap,raw)
+        need(snap['pagination_complete'] is True and snap['truncated'] is False,'EXPORT_INCOMPLETE_PAGE')
         expected={'finam_md_v1:'+RUN+':'+lane+':'+suffix for lane in ['imoexf','usdrubf','riz6'] for suffix in ['m1','m10','sessions']}
-        complete=complete and set(snap['boundaries'])==expected and snap['streams']==streams
+        need(set(snap['boundaries'])==expected and snap['streams']==streams,'EXPORT_BOUNDARY_SET')
         for key in expected:
             rows=streams[key];bound=snap['boundaries'][key]
-            complete=complete and bound['rows']==len(rows) and bound['tail']==(rows[-1][0] if rows else None)
-    except Exception:pass
+            need(bound['rows']==len(rows) and bound['tail']==(rows[-1][0] if rows else None),'EXPORT_BOUNDARY_COUNT')
+        complete=True
+    except Exception as e:export_error=str(e) if isinstance(e,Hold) else type(e).__name__
     if not complete:issues.append('PUBLIC_EXPORT_INCOMPLETE_OR_UNSEALED')
     try:
         plan=load(Path(data)/'trading-window.json')
@@ -184,24 +240,28 @@ def evaluate(data,t,events,streams,start,end):
             terminal_ok=bool(len(terminal)==1 and terminal[0]['proof']['kind']=='rest' and initial in eods)
             next_plans=[v for v in plans if v['day_start_ms']==p['next_day_start_ms']]
             next_slots=[s for s in slots if s['day_start_ms']==p['next_day_start_ms'] and s['open_ms']>=p['next_trading_ms'] and s['checked_at_ms']<=end]
+            cutoff=min(end,snap['captured_at_ms']);accounting=None
+            if next_plans:
+                accounting=due_inventory(next_plans[0],slots,cutoff)
+                if accounting['missing_labels']:out['issues'].append('NEXT_DAY_DUE_M10_MISSING')
             late=[r for r in events if r['instrument']==lane and r['event'] in ['SOURCE_HOLD','SECURITY_HOLD','EOD_INVENTORY_CONFLICT']]
             if not terminal_ok:out['issues'].append('TERMINAL_REST_EOD_NOT_PROVEN')
             if not (end>=p['required_observation_to_ms'] and after and next_plans and next_slots):out['issues'].append('NEXT_OPEN_POSITIVE_DATA_NOT_PROVEN')
             if late:out['issues'].append('LANE_HOLD_OBSERVED')
             recovery=stages([r for r in events if r['instrument']==lane],ws)
             if recovery['reconnect']=='LOSS_WITHOUT_CONFIRMED_RECOVERY':out['issues'].append('RECOVERY_LINEAGE_INCOMPLETE')
-            taxonomy=[]
-            for phase in p['phases']:
-                observed=[r for r in ws if phase['start_ms']<=r['open_ms']<phase['end_ms']]
-                taxonomy.append(dict(**phase,observed_ws_m1=len(observed),
-                    classification='EXPECTED_QUIET_FROM_SCHEDULE_NOT_NO_TRADE_PROOF' if phase['kind']=='quiet' else 'ACTIVE_SPARSE_NO_SYNTHETIC_MINUTES'))
+            taxonomy=phase_taxonomy(p['phases'],ws)
             out.update(status='OBSERVED' if not out['issues'] and complete else 'PARTIAL',terminal_rest_eod=terminal_ok,
                 next_open_ws_m1=len(after),next_open_m10=len(next_slots),eod_days=sorted(eods),plan_days=[v['day_start_ms'] for v in plans],
+                next_day_accounting=accounting,post_open_observation=dict(required_to_ms=p['required_observation_to_ms'],
+                    actual_end_ms=end,duration_reached=end>=p['required_observation_to_ms'],data_return_observed=bool(after),
+                    first_ws_open_ms=min((r['open_ms'] for r in after),default=None),last_ws_close_ms=max((r['close_ms'] for r in after),default=None),
+                    last_m10_checked_at_ms=max((s['checked_at_ms'] for s in next_slots),default=None)),
                 phase_inventory=taxonomy,auth_generations=sorted({r['details']['auth_generation'] for r in events if r['instrument']==lane and r['event']=='AUTH_READY'}),
                 m10_source_mix=dict(Counter(s['proof']['kind'] for s in slots)),revisions_vs_retained_m1=sum(1 for s in slots for row in s['m1'] for old in m1
                     if row['open_ms']==old['open_ms'] and m1_hash(row)!=m1_hash(old)),
                 missing_active_m1_not_assumed_zero=True,recovery=recovery,resource_info=snap.get('info',{}) if complete else {})
         except Exception as e:out['issues'].append(str(e) if isinstance(e,Hold) else type(e).__name__)
         issues += [lane+':'+v for v in out['issues']];lanes[lane]=out
-    return dict(issues=sorted(set(issues)),lanes=lanes,export_complete=complete,
+    return dict(issues=sorted(set(issues)),lanes=lanes,export_complete=complete,export_completion=export_proof,export_error=export_error,
         models_attached=False,full_day_credit=False,alor_parity=False)

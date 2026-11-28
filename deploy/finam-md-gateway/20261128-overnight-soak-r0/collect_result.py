@@ -8,7 +8,7 @@ names=['installation.json','timing.json','arming.json','attempt.json','arm-attem
  'trading-window.json','config-validation.json','clock-before.json','auth-calendar-before.json',
  'private-input-hashes.json','redis-before.json','redis-after-md-stop.json','start-md.json','start-redis.json',
  'intent-md.json','intent-redis.json','owner-md.json','owner-redis.json','launch.json','stop.json','emergency.json',
- 'abort.json','snapshot-HOLD.json','protected-after.json','result.json','journal-md.txt','journal-redis.txt','gateway.jsonl','redis.log',
+ 'abort.json','snapshot-HOLD.json','snapshot-worker.json','snapshot-completion.json','protected-after.json','result.json','journal-md.txt','journal-redis.txt','gateway.jsonl','redis.log',
  'stop-policy.json','job-md.json','job-redis.json','start-uncertain-md.json','start-uncertain-redis.json','finish-rescue.json','safety-latches.json',
  'exit/exit-md.json','exit/exit-redis.json']
 names += [f.relative_to(root).as_posix() for d in root.glob('stop-events-*') if d.is_dir() and not d.is_symlink() for f in d.glob('*.json')]

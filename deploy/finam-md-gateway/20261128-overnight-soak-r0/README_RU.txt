@@ -1,4 +1,4 @@
-FINAM MD-only EOD / overnight — SOURCE CANDIDATE R0, 28.11.2026
+FINAM MD-only EOD / overnight — SOURCE CORRECTION CANDIDATE R1, 28.11.2026
 
 Основание: RESULT ACCEPT R1 (27Nov) и SCOPE ACCEPT MD-only EOD/overnight от28Nov.
 Это узкая новая обвязка, НЕ изменение принятого R0/R1 и НЕ execution authority.
@@ -61,8 +61,9 @@ Private inputs/ACL/passwords/secret/AOF по-прежнему не входят 
 soak_analysis сохраняет per-lane/per-phase OBSERVED/PARTIAL, terminal REST + exact
 Plan/EOD inventory hashes, next-day Plan/M1/M10, known quiet vs unknown, fingerprints,
 M1/M10 source mix/revisions и INFO resource evidence. Нет модели или ордеров.
-Reconnect OBSERVED требует именно loss -> attempt -> rebound -> resync -> READY ->
-retained WS progress той же generation; без разрыва NOT_EXERCISED. Это diagnostics,
+Reconnect OBSERVED требует loss -> same-generation attempt -> {rebound,resync}
+в любом порядке -> READY -> retained WS progress. Milestones/failed attempts
+хранятся отдельно по generation; без разрыва NOT_EXERCISED. Это diagnostics,
 не изменение production recovery. 2s model SLA/ALOR parity/full-day credit не выдаём.
 Runtime phase/resource sampling cadence и actual calendar будут закреплены в
 следующем exact execution package; здесь нет скрытого observer/timer на VPS.
@@ -81,3 +82,31 @@ https://redis.io/docs/latest/commands/xrange/
 Никаких новых Rust builds, VPS/FINAM calls, установки, activation, cleanup, main
 push/merge в этом source slice нет. Следующий шаг — SOURCE REVIEW, затем native
 qualification изменённых units/STOP/export, потом exact-date execution proposal.
+
+Узкая коррекция по SOURCE REVIEW e110b7f4
+OVERNIGHT-R0-1: сравнивается весь next-day Plan prefix, due к min(process exit,
+snapshot capture), с earliest Rust admission close+1000ms. Это boundary accounting,
+не2s SLA: delayed checked_at принимается до cutoff. Missing due M10 => PARTIAL
+только конкретного lane; REST-confirmed empty тоже accounted, M1 не синтезируются.
+DATA-return, duration и last progress telemetry отражены отдельно; первый EOD
+и результаты здоровых lanes не стираются. Positive fixture теперь действительно
+содержит весь due prefix, а не прежние8 ранних slots.
+OVERNIGHT-R0-2: resync до bind и bind до resync равноправны; attempt нельзя брать
+из другого generation, progress до READY/REST-only не даёт recovery credit.
+OVERNIGHT-R0-3: после snapshot rename+parent fsync child сохраняет worker receipt
+с SHA файла/MD witness. Parent join exit0 -> отдельный root0600 completion receipt,
+его bounded fsync/reread ДО Redis dispatch -> snapshot_saved=True в stop receipt.
+Final analyzer требует всю цепочку, точные bytes/hash/timing/worker identity и
+отсутствие snapshot-HOLD. Видимый файл, worker receipt без exit0, timeout/late или
+неполная final validation не дают complete credit. Available snapshot остаётся
+для diagnosis. Safety/Redis STOP budgets и geometry не менялись из-за этих ошибок.
+Public export whitelist включает snapshot-worker.json и snapshot-completion.json.
+OVERNIGHT-R0-4/P2: каждая M1 внутри slot обязана иметь positive interval overlap
+с Trading/Auction exact retained Plan calendar. Частичная auction minute допустима;
+phase taxonomy считает overlap и отдельно mixed/fully-contained, не целиком quiet
+по одной open label. Counts разных phases для mixed minutes не аддитивны.
+
+Добавлены paired counterexamples и local fork/fsync negative boundaries после
+rename, до/после worker receipt, до exit0 и при неуспехе parent completion record.
+Локальные filesystem/fork tests используют dummy data и mocked root ownership;
+они НЕ закрывают native Linux/systemd qualification из независимого review.

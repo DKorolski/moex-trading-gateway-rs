@@ -2,7 +2,7 @@ import copy,io,json,tempfile,time,unittest
 from pathlib import Path
 from unittest.mock import patch
 import common as c, readiness as r, units, redis_io, analysis, soak_analysis as sa
-from test_support import profile,schedule,inventory
+from test_support import profile,schedule,inventory,export_fixture
 
 class Duration(unittest.TestCase):
     def setUp(self):self.c=profile();self.at=c.ms('2026-11-30T12:00:00Z')
@@ -96,16 +96,14 @@ class Inventory(unittest.TestCase):
         self.c=profile();self.t=c.timing(self.c,c.ms('2026-11-30T12:00:00Z'));self.auth=schedule(self.c,self.t)
         self.streams={}
         for lane,s in self.auth['sources'].items():self.streams.update(inventory(lane,s,self.t))
-    def evaluate(self,edit=None,sealed=True):
+    def evaluate(self,edit=None,sealed=True,evidence_edit=None,events=None):
         streams=copy.deepcopy(self.streams)
         if edit:edit(streams)
         with tempfile.TemporaryDirectory() as d:
-            root=Path(d);plan=r.phase_plan(self.auth,self.t,self.c);witness=dict(observed_at_ms=self.t['normal_stop_ms']+1)
-            (root/'trading-window.json').write_bytes(c.enc(plan));(root/'stop.json').write_bytes(c.enc(dict(roles=dict(md=dict(witness=witness)))))
-            boundaries={key:dict(rows=len(rows),tail=rows[-1][0] if rows else None) for key,rows in streams.items() if isinstance(rows,list)}
-            snap=dict(pagination_complete=sealed,truncated=False,writer_stop_witness_sha256=c.sha(c.enc(witness)),captured_at_ms=witness['observed_at_ms']+1,info={},streams=streams,boundaries=boundaries)
-            (root/'redis-after-md-stop.json').write_bytes(c.enc(snap))
-            return sa.evaluate(root,self.t,[],streams,self.t['start_ms'],self.t['normal_stop_ms']+1)
+            root=Path(d);plan=r.phase_plan(self.auth,self.t,self.c)
+            (root/'trading-window.json').write_bytes(c.enc(plan));export_fixture(root,self.t,streams,sealed)
+            if evidence_edit:evidence_edit(root)
+            return sa.evaluate(root,self.t,events or [],streams,self.t['start_ms'],self.t['normal_stop_ms']+1)
     def test_terminal_eod_and_next_day_positive_all_lanes(self):
         out=self.evaluate();self.assertEqual(out['issues'],[])
         self.assertTrue(all(v['terminal_rest_eod'] and v['next_open_ws_m1'] and v['status']=='OBSERVED' for v in out['lanes'].values()))

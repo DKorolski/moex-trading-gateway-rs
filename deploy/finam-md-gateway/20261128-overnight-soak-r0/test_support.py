@@ -44,7 +44,7 @@ def inventory(lane,source,t):
         labels=sorted(labels);plan=dict(schema='finam.md.session-plan.v1',instrument=lane,day_start_ms=day,labels=labels,
             calendar=calendar,admitted_at_ms=t['created_at_ms']);fp=sa.digest(plan)
         session=dict(kind='plan',value=plan);out[base+':sessions'].append(row(str(day)+'-0',session,sa.session_hash(session)))
-        chosen=labels if index==0 else labels[:8];slots=[];chain=sha(b'finam.md.m10-prefix.v1')
+        chosen=labels if index==0 else [label for label in labels if label+601000<=t['normal_stop_ms']];slots=[];chain=sha(b'finam.md.m10-prefix.v1')
         for label in chosen:
             # Positive WS minute after the next trading opening. Other slots
             # are explicit REST-confirmed empty fixture intervals.
@@ -72,3 +72,24 @@ def inventory(lane,source,t):
             session=dict(kind='eod',value=eod);out[base+':sessions'].append(row(str(day)+'-1',session,sa.session_hash(session)))
         out[base+':m10-frontier']=enc(dict(plan=fp,count=len(slots),tail=str(chosen[-1])+'-0',chain=chain)).decode()
     return out
+
+def export_fixture(root,t,streams,sealed=True):
+    """Synthetic completion records; no claim of actual worker/fsync execution."""
+    root=Path(root);at=t['normal_stop_ms'];offset=t['wall_mono_offset_ms']
+    witness=dict(observed_at_ms=at+1)
+    stop=dict(roles=dict(md=dict(witness=witness,snapshot_saved=True)))
+    bounds={key:dict(rows=len(rows),tail=rows[-1][0] if rows else None) for key,rows in streams.items() if isinstance(rows,list)}
+    wh=sha(enc(witness));snap=dict(pagination_complete=sealed,truncated=False,writer_stop_witness_sha256=wh,
+        captured_at_ms=at+2,info={},streams=streams,boundaries=bounds)
+    raw=enc(snap);(root/'redis-after-md-stop.json').write_bytes(raw)
+    worker=dict(schema='finam.md.export-worker.v1',run_id=RUN,worker_pid=9001,snapshot_name='redis-after-md-stop.json',
+        snapshot_sha256=sha(raw),snapshot_bytes=len(raw),writer_stop_witness_sha256=wh,
+        snapshot_durable_mono_us=(at+3-offset)*1000,snapshot_durable_at_ms=at+3)
+    worker_raw=enc(worker);(root/'snapshot-worker.json').write_bytes(worker_raw)
+    completion=dict(schema='finam.md.export-completion.v1',run_id=RUN,boot_id=t['boot_id'],timing_sha256=sha(enc(t)),
+        snapshot_name=worker['snapshot_name'],snapshot_sha256=sha(raw),snapshot_bytes=len(raw),writer_stop_witness_sha256=wh,
+        worker_receipt_sha256=sha(worker_raw),worker_pid=9001,worker_exit_code=0,worker_joined=True,
+        started_mono_us=(at+1-offset)*1000,observed_mono_us=(at+4-offset)*1000,observed_at_ms=at+4,
+        budget_end_mono_us=(at+12000-offset)*1000,redis_dispatch_mono_us=(t['redis_stop_ms']-offset)*1000)
+    (root/'snapshot-completion.json').write_bytes(enc(completion));(root/'stop.json').write_bytes(enc(stop))
+    return snap,stop,worker,completion
