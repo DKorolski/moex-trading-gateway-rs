@@ -3,7 +3,7 @@ use super::*;
 use crate::m10::{
     calendar::Calendar,
     store::{Session, Store},
-    Coverage, Plan, Proof,
+    Coverage, PendingInventory, Plan, Proof,
 };
 
 pub(super) async fn wait_event(j: &Journal, event: &str) {
@@ -77,10 +77,18 @@ async fn stale_or_mixed_ws_proof_uses_real_rest_preparation() {
         assert!(proof.covers(p.labels[0]));
         let (_tx, rx) = watch::channel(Some(proof));
         let j = Journal::new("coverage-not-finam".into(), p.instrument);
-        let (candidate, inventory, _) =
-            crate::m10::prepare_candidate(&fixture.upstream, &db, &p, p.labels[0], &rx, &j)
-                .await
-                .unwrap();
+        let mut pending = PendingInventory::default();
+        let (candidate, inventory, _) = crate::m10::prepare_candidate(
+            &fixture.upstream,
+            &db,
+            &p,
+            p.labels[0],
+            &rx,
+            &j,
+            &mut pending,
+        )
+        .await
+        .unwrap();
         assert!(matches!(candidate.proof, Proof::Rest(_)));
         assert_eq!(inventory.rows, vec![first.clone(), second.clone()]);
         db.commit_slot(&candidate, &p, inventory).await.unwrap();
@@ -192,8 +200,18 @@ async fn corrupt_retained_m1_is_not_candidate_retry_or_rest_fallback() {
         .unwrap();
     let (_coverage, rx) = watch::channel(None);
     let j = Journal::new("corrupt-not-finam".into(), p.instrument);
+    let mut pending = PendingInventory::default();
     assert!(matches!(
-        crate::m10::prepare_candidate(&fixture.upstream, &db, &p, p.labels[0], &rx, &j).await,
+        crate::m10::prepare_candidate(
+            &fixture.upstream,
+            &db,
+            &p,
+            p.labels[0],
+            &rx,
+            &j,
+            &mut pending
+        )
+        .await,
         Err(Error::CanonicalIntegrity)
     ));
     assert_eq!(fixture.state.history_calls.load(Ordering::SeqCst), 0);
@@ -372,4 +390,193 @@ async fn temporarily_incomplete_rest_converges_without_rewriting_known() {
     assert_eq!(retained.open_ms, p.labels[0]);
     assert!(matches!(retained.proof, Proof::Rest(_)));
     assert_eq!(retained.m1.len(), 1);
+}
+
+/// Deliberately privileged mutation of disposable fixture Redis only.
+/// Production writer ACL still excludes XDEL/DEL; no production mutation path.
+async fn regress_inventory(c: &Config, db: &Store, p: &Plan, remove: bool) {
+    let key = format!("{}:imoexf:m1", c.prefix());
+    let mut rows = db
+        .source
+        .inventory(p.labels[0], p.labels[0] + 600000)
+        .await
+        .unwrap()
+        .rows;
+    let mut redis = redis::Client::open(c.redis_url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    if remove {
+        let deleted: usize = redis::cmd("XDEL")
+            .arg(&key)
+            .arg(rows[0].id())
+            .query_async(&mut redis)
+            .await
+            .unwrap();
+        assert_eq!(deleted, 1);
+    } else {
+        // Same ID and values hash, different valid exact payload/provenance.
+        // Restore the remaining rows exactly, so every individual read is valid.
+        let original_hash = rows[0].values_hash().unwrap();
+        rows[0].connection_generation += 1;
+        rows[0].validate(p.instrument).unwrap();
+        assert_eq!(rows[0].values_hash().unwrap(), original_hash);
+        let _: usize = redis::cmd("DEL")
+            .arg(&key)
+            .query_async(&mut redis)
+            .await
+            .unwrap();
+        for row in rows {
+            let _: String = redis::cmd("XADD")
+                .arg(&key)
+                .arg(row.id())
+                .arg("values_sha256")
+                .arg(row.values_hash().unwrap())
+                .arg("payload")
+                .arg(serde_json::to_string(&row).unwrap())
+                .query_async(&mut redis)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable local Redis, never operational Redis"]
+async fn inventory_regression_between_reads_is_fatal_not_candidate_retry() {
+    for remove in [false, true] {
+        let (fixture, c, db, p) = setup(&format!("floor-between-{remove}"), 7).await;
+        known(&db, &p, 1, 1).await;
+        let (_coverage, rx) = watch::channel(None);
+        let j = Journal::new("regression-between-not-finam".into(), p.instrument);
+        let mut pending = PendingInventory::default();
+        let preparation = crate::m10::prepare_candidate(
+            &fixture.upstream,
+            &db,
+            &p,
+            p.labels[0],
+            &rx,
+            &j,
+            &mut pending,
+        );
+        tokio::pin!(preparation);
+        tokio::select! {
+            _=fixture.state.history_entered.notified()=>{},
+            _=&mut preparation=>panic!("REST barrier not reached"),
+            _=tokio::time::sleep(Duration::from_secs(3))=>panic!("REST barrier timeout"),
+        }
+        regress_inventory(&c, &db, &p, remove).await;
+        fixture.state.history_release.notify_one();
+        assert!(matches!(preparation.await, Err(Error::CanonicalIntegrity)));
+        assert!(db.slot_tail().await.unwrap().is_none());
+        assert_eq!(db.next_index(&p).await.unwrap(), 0);
+        assert!(!j
+            .fixture_lines()
+            .iter()
+            .any(|r| r["event"] == "CANDIDATE_DIVERGED"));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable local Redis, never operational Redis"]
+async fn inventory_floor_survives_cas_refusal_and_allows_only_append() {
+    for mutation in [None, Some(false), Some(true)] {
+        let (fixture, c, db, p) =
+            setup(&format!("floor-cas-{}", mutation.map_or(2, usize::from)), 9).await;
+        known(&db, &p, 1, 1).await;
+        let (_coverage, rx) = watch::channel(None);
+        let j = Journal::new("regression-cas-not-finam".into(), p.instrument);
+        let mut pending = PendingInventory::default();
+        let (candidate, inventory, _) = crate::m10::prepare_candidate(
+            &fixture.upstream,
+            &db,
+            &p,
+            p.labels[0],
+            &rx,
+            &j,
+            &mut pending,
+        )
+        .await
+        .unwrap();
+        // Real concurrent append after the last Rust inventory read: exact Lua
+        // CAS must still reject this candidate without exposing any M10.
+        known(&db, &p, 8, 1).await;
+        assert_eq!(
+            db.commit_slot(&candidate, &p, inventory).await.err(),
+            Some(Error::InventoryChanged)
+        );
+        assert!(db.slot_tail().await.unwrap().is_none());
+        if let Some(remove) = mutation {
+            regress_inventory(&c, &db, &p, remove).await;
+        }
+        fixture.state.http_mode.store(4, Ordering::SeqCst);
+        let calls = fixture.state.history_calls.load(Ordering::SeqCst);
+        let rebuilt = crate::m10::prepare_candidate(
+            &fixture.upstream,
+            &db,
+            &p,
+            p.labels[0],
+            &rx,
+            &j,
+            &mut pending,
+        )
+        .await;
+        if mutation.is_some() {
+            assert!(matches!(rebuilt, Err(Error::CanonicalIntegrity)));
+            assert_eq!(fixture.state.history_calls.load(Ordering::SeqCst), calls);
+            assert!(db.slot_tail().await.unwrap().is_none());
+            assert_eq!(db.next_index(&p).await.unwrap(), 0);
+        } else {
+            let (candidate, inventory, _) = rebuilt.unwrap();
+            assert_eq!(candidate.m1.len(), 2);
+            assert_eq!(
+                db.commit_slot(&candidate, &p, inventory).await.unwrap(),
+                crate::publication::Published::Appended
+            );
+            assert_eq!(db.next_index(&p).await.unwrap(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable local Redis, never operational Redis"]
+async fn actor_keeps_inventory_floor_across_candidate_retry() {
+    for remove in [false, true] {
+        let (fixture, c, db, p) = setup(&format!("floor-actor-{remove}"), 6).await;
+        known(&db, &p, 1, 1).await;
+        let j = Arc::new(Journal::new(
+            "regression-actor-not-finam".into(),
+            p.instrument,
+        ));
+        let (_coverage, rx) = watch::channel(None);
+        let (_stop, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(crate::m10::run(
+            c.clone(),
+            fixture.upstream.clone(),
+            p.instrument,
+            j.clone(),
+            rx,
+            stop_rx,
+        ));
+        wait_event(&j, "M10_RECOVERING").await;
+        regress_inventory(&c, &db, &p, remove).await;
+        if !remove {
+            fixture.state.http_mode.store(9, Ordering::SeqCst);
+        }
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(7), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .err(),
+            Some(Error::CanonicalIntegrity)
+        );
+        assert!(db.slot_tail().await.unwrap().is_none());
+        assert_eq!(db.next_index(&p).await.unwrap(), 0);
+        assert!(!j.fixture_lines().iter().any(|r| matches!(
+            r["event"].as_str(),
+            Some("M10_PUBLISHED" | "M10_EMPTY_CONFIRMED" | "EOD_ACCOUNTED")
+        )));
+    }
 }

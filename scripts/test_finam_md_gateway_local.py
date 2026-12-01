@@ -35,6 +35,9 @@ GATES = [
     "allowed_session_close_rebinds_but_unknown_error_and_binary_hold",
     "protocol_hold_does_not_stop_healthy_peer_worker",
     "temporarily_incomplete_rest_converges_without_rewriting_known",
+    "inventory_regression_between_reads_is_fatal_not_candidate_retry",
+    "inventory_floor_survives_cas_refusal_and_allows_only_append",
+    "actor_keeps_inventory_floor_across_candidate_retry",
 ]
 def main():
     ap = argparse.ArgumentParser(description=__doc__)

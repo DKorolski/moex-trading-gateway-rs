@@ -19,6 +19,57 @@ use std::{sync::Arc, time::Duration};
 use store::{Eod, Session, Store};
 use tokio::{sync::watch, time::Instant};
 
+/// Exact lower bound for ONE unresolved slot, independent of retry/store caches.
+/// This is task-local evidence (at most ten tokens), not a new persisted format.
+#[derive(Default)]
+pub(crate) struct PendingInventory {
+    slot: Option<(String, i64)>,
+    tokens: Vec<(String, String, String)>,
+}
+impl PendingInventory {
+    fn observe(
+        &mut self,
+        plan: &Plan,
+        label: i64,
+        inventory: &crate::publication::Inventory,
+    ) -> Result<()> {
+        let key = (plan.fingerprint()?, label);
+        if inventory.start != label
+            || inventory.end != label + 600000
+            || inventory.tokens.len() > 10
+            || self.slot.as_ref().is_some_and(|old| old != &key)
+            || !inventory.tokens.starts_with(&self.tokens)
+        {
+            return Err(Error::CanonicalIntegrity);
+        }
+        self.slot = Some(key);
+        self.tokens.clone_from(&inventory.tokens);
+        Ok(())
+    }
+
+    /// Called only AFTER Store::next_index validates the retained frontier.
+    /// Covers a committed append whose reply/readback was lost on a prior try.
+    fn advance(&mut self, plan: &Plan, next: usize) -> Result<()> {
+        if let Some((fingerprint, label)) = &self.slot {
+            if fingerprint != &plan.fingerprint()? {
+                return Err(Error::CanonicalIntegrity);
+            }
+            let prior = plan
+                .labels
+                .iter()
+                .position(|v| v == label)
+                .ok_or(Error::CanonicalIntegrity)?;
+            if next < prior {
+                return Err(Error::CanonicalIntegrity);
+            }
+            if next > prior {
+                *self = Self::default();
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(crate) async fn run(
     c: Arc<Config>,
     upstream: Arc<Upstream>,
@@ -31,6 +82,7 @@ pub(crate) async fn run(
     let mut calendar = None;
     let mut store_cache = None;
     let mut refresh = Instant::now();
+    let mut pending = PendingInventory::default();
     loop {
         let step = async {
             if store_cache.is_none() {
@@ -107,6 +159,7 @@ pub(crate) async fn run(
                 }
             };
             let next = store.next_index(&plan).await?;
+            pending.advance(&plan, next)?;
             if next == plan.labels.len() {
                 if now < plan.close_ms() + 1000 {
                     return Ok(());
@@ -143,7 +196,8 @@ pub(crate) async fn run(
                 return Ok(());
             }
             let (candidate, current, revised) =
-                prepare_candidate(&upstream, store, &plan, label, &coverage, &j).await?;
+                prepare_candidate(&upstream, store, &plan, label, &coverage, &j, &mut pending)
+                    .await?;
             if revised > 0 {
                 j.emit(
                     Event::RevisionObserved,
@@ -160,6 +214,8 @@ pub(crate) async fn run(
                 return Err(Error::AuthUnavailable);
             }
             let outcome = store.commit_slot(&candidate, &plan, current).await?;
+            // commit_slot returned only after exact retained prefix/readback checks.
+            pending = PendingInventory::default();
             if outcome != Published::ExactDuplicate {
                 j.emit(
                     if candidate.bar.is_some() {
@@ -220,8 +276,10 @@ pub(crate) async fn prepare_candidate(
     label: i64,
     coverage: &watch::Receiver<Option<Coverage>>,
     journal: &Journal,
+    pending: &mut PendingInventory,
 ) -> Result<(Slot, crate::publication::Inventory, usize)> {
     let initial = store.source.inventory(label, label + 600000).await?;
+    pending.observe(plan, label, &initial)?;
     let proof = coverage.borrow().clone();
     let terminal = Some(&label) == plan.labels.last();
     let candidate = if !terminal
@@ -247,6 +305,7 @@ pub(crate) async fn prepare_candidate(
         Slot::rest(plan, label, raw, chrono::Utc::now().timestamp_millis())?
     };
     let current = store.source.inventory(label, label + 600000).await?;
+    pending.observe(plan, label, &current)?;
     let divergence = if initial.tokens != current.tokens {
         Some(crate::journal::CandidateStage::InventoryReread)
     } else if matches!(&candidate.proof, Proof::Ws(old) if !coverage.borrow().as_ref().is_some_and(|now|

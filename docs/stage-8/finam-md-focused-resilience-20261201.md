@@ -12,9 +12,10 @@ accepted the retained evidence and requested this focused correction.
 
 ## Candidate convergence, not stored-data leniency
 
-M10 preparation now reads an exact, validated M1 inventory before constructing
-an unpublished candidate and again afterwards. A changed inventory discards the
-attempt. Every retry reconstructs the candidate; it never patches an old slot.
+M10 preparation reads an exact, validated M1 inventory before constructing an
+unpublished candidate and again afterwards. An append-only inventory change
+discards the attempt; loss or replacement of an already witnessed exact token
+is fatal. Every retry reconstructs the candidate; it never patches an old slot.
 
 WS eligibility checks the complete coverage/generation/provenance requirements
 for every included row before constructing a strict Slot. Stale coverage or mixed
@@ -104,10 +105,49 @@ tests. Evidence and exact counts are provided separately with the immutable
 source commit and diff. Local test success is not Linux release/native/FINAM
 acceptance.
 
-Final local evidence: 37 normal Rust tests; 22 explicitly executed integration/
+R0 local evidence: 37 normal Rust tests; 22 explicitly executed integration/
 compatibility gates; 413 broker-core and 105 broker-finam regressions; strict
 clippy and format PASS. The source-template Python suite has 93 passing tests.
 The integration count excludes the two fixture-helper subprocess entry points.
+
+## R1 — RESILIENCE-R0-1 correction
+
+R0 source review of `b580e9550afa5762a84953a7430c49d14d0b5b0b` accepted the
+other scoped changes but found one P1: a retried candidate could forget an M1
+that had disappeared or whose exact token had changed. This correction is local
+to that finding; protocol, reporting, recovery and store CAS code are unchanged.
+
+`PendingInventory` lives in the existing M10 task, outside the resettable Store
+cache. It retains the slot/Plan identity and at most ten exact Redis tokens
+(ID, values hash, payload). Both initial and post-candidate reads must extend the
+previous tokens as an exact prefix. Only monotone append can remain transient.
+Removal, replacement (even with the same valid values hash), backwards frontier
+movement or changed unresolved Plan/slot identity returns CanonicalIntegrity.
+Successful observations update the bound even if the candidate itself must be
+retried, and CAS refusal never clears it.
+
+The bound is released only after verified commit/readback, or after
+`Store::next_index` proves advancement past the pending slot (covering an
+ambiguous successful commit). Merely retrying, losing a reply, rebuilding the
+Store connection or reading an empty current inventory does not reset it.
+This is task-local memory, not restart-persistent evidence or a new Redis
+subsystem. No stored formats, extra keys, synthetic rows or production ACL
+changes are introduced.
+
+New Rust/Redis regressions deliberately use a privileged disposable-fixture
+connection to remove or replace rows. Production writer ACL still forbids those
+operations. Tests cover:
+
+- regression between initial read and REST completion;
+- deletion/replacement after exact Lua CAS refusal, plus normal append recovery;
+- deletion/replacement across the real M10 actor retry loop, with no empty M10;
+- exact-byte replacement with unchanged values hash, ten-token memory bound,
+  and release only on verified append/advance.
+
+R1 repeats the existing peer, STOP, budget, strict corruption, EOD, snapshot
+compatibility and protocol gates; it does not add a new operational campaign.
+Final R1 local gates: 38 normal Rust tests, 25 explicit integration/compatibility
+gates, strict clippy, format, 413 broker-core and 105 broker-finam regressions PASS.
 
 After SOURCE ACCEPT: exact changed Linux ELF/release review, then a separately
 approved targeted real MD-only observation. No automatic new 24-hour soak, no

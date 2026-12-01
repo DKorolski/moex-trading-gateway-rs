@@ -305,6 +305,81 @@ fn mandatory_rest_cannot_erase_known_m1_and_price_revision_is_explicit() {
 }
 
 #[test]
+fn pending_inventory_is_bounded_exact_and_released_only_after_advance() {
+    let p = plan();
+    let make = |label, rows: Vec<crate::publication::Record>| {
+        let tokens = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.id(),
+                    r.values_hash().unwrap(),
+                    serde_json::to_string(r).unwrap(),
+                )
+            })
+            .collect();
+        crate::publication::Inventory {
+            start: label,
+            end: label + 600000,
+            rows,
+            tokens,
+        }
+    };
+    let two = make(p.labels[0], slot(&p, 0, &[1, 8]).m1);
+    let one = make(p.labels[0], two.rows[..1].to_vec());
+    let mut pending = PendingInventory::default();
+    pending.observe(&p, p.labels[0], &one).unwrap();
+    pending.observe(&p, p.labels[0], &two).unwrap();
+    assert_eq!(pending.tokens.len(), 2);
+    assert_eq!(
+        pending.observe(&p, p.labels[0], &one).err(),
+        Some(Error::CanonicalIntegrity)
+    );
+    // Valid values hashes are insufficient: exact payload replacement is fatal.
+    let mut changed = two.rows.clone();
+    changed[0].connection_generation += 1;
+    changed[0].validate(p.instrument).unwrap();
+    let replacement = make(p.labels[0], changed);
+    assert_eq!(replacement.tokens[0].1, two.tokens[0].1);
+    assert_ne!(replacement.tokens[0].2, two.tokens[0].2);
+    assert_eq!(
+        pending.observe(&p, p.labels[0], &replacement).err(),
+        Some(Error::CanonicalIntegrity)
+    );
+    pending.observe(&p, p.labels[0], &two).unwrap(); // failed observation never lowered the bound
+    let next = make(p.labels[1], slot(&p, 1, &[1]).m1);
+    assert_eq!(
+        pending.observe(&p, p.labels[1], &next).err(),
+        Some(Error::CanonicalIntegrity)
+    );
+    pending.advance(&p, 0).unwrap();
+    assert_eq!(pending.tokens.len(), 2);
+    pending.advance(&p, 1).unwrap(); // caller has already verified the store frontier
+    assert!(pending.tokens.is_empty() && pending.slot.is_none());
+    pending.observe(&p, p.labels[1], &next).unwrap();
+    assert_eq!(
+        pending.advance(&p, 0).err(),
+        Some(Error::CanonicalIntegrity)
+    );
+    let mut other_plan = p.clone();
+    other_plan.admitted_at_ms += 1;
+    assert_eq!(
+        pending.advance(&other_plan, 1).err(),
+        Some(Error::CanonicalIntegrity)
+    );
+    let mut max = PendingInventory::default();
+    let ten = make(p.labels[0], slot(&p, 0, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]).m1);
+    max.observe(&p, p.labels[0], &ten).unwrap();
+    let mut eleven = ten.clone();
+    eleven.tokens.push(eleven.tokens[0].clone());
+    assert_eq!(
+        max.observe(&p, p.labels[0], &eleven).err(),
+        Some(Error::CanonicalIntegrity)
+    );
+    assert_eq!(max.tokens.len(), 10);
+}
+
+#[test]
 #[ignore = "requires explicit original public snapshot, no provider or Redis"]
 fn original_overnight_snapshot_still_passes_strict_rust_validation() {
     let path =
