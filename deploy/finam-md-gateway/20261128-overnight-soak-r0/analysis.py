@@ -2,6 +2,16 @@
 from collections import Counter
 from common import *
 from recovery_observation import stages,unavailable_inventory_stages
+def outcome_axes(closed,mapping_ok,proven,states,deadline,safety_issues):
+    """Additive diagnostics only. Never substitutes the strict legacy verdict."""
+    physical=closed and mapping_ok and bool(proven) and all(proven.values()) and all(
+        0<int(s['ExecMainExitTimestampMonotonic'])<=deadline for s in states.values())
+    main={role:('UNPROVEN' if s.get('provenance')!='root_exec_stop_post' else
+        'SUCCESS' if s.get('Result')=='success' and s.get('ExecMainCode')=='1' and s.get('ExecMainStatus')=='0' else 'FAILED')
+        for role,s in states.items()}
+    forced='RECORDED_FORCE_OR_UNCERTAINTY' if any(s.startswith('FORCED') for s in safety_issues) else (
+        'UNKNOWN' if any('MISSING' in s or 'LOGGING' in s for s in safety_issues) else 'NOT_RECORDED')
+    return dict(physical_containment_proven=physical,main_exit_outcomes=main,forced_action_evidence=forced)
 def parse_logs(raw):
     events=[]
     for line in raw.splitlines():
@@ -168,4 +178,5 @@ def summarize(data,t,states,closed,protected_equal):
             and not any('FORCED' in s or 'AMBIGUOUS' in s or 'LOGGING' in s for s in issues),
         subtree_predeadline_proofs=proven,protected_equal=protected_equal,raw_manager_states=raw_states,
         exit_facts={r:s if r in evidence else None for r,s in states.items()},exit_evidence_errors=exit_errors,
-        phase_observations=phases,export_complete=phases['export_complete'],captured_at_ms=now(),timing=t)
+        phase_observations=phases,export_complete=phases['export_complete'],captured_at_ms=now(),timing=t,
+        outcome_axes=outcome_axes(closed,mapping_ok,proven,states,deadline,safe))

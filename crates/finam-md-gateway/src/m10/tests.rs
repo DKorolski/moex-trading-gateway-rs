@@ -284,6 +284,16 @@ fn mandatory_rest_cannot_erase_known_m1_and_price_revision_is_explicit() {
     let known = slot(&p, 0, &[1, 8]);
     let empty = slot(&p, 0, &[]);
     assert!(empty.compare_known(&known.m1).is_err());
+    assert_eq!(
+        empty.compare_candidate_known(&known.m1).err(),
+        Some(Error::CandidateInputsChanged)
+    );
+    let mut corrupt = known.m1.clone();
+    corrupt[0].schema = "corrupt-retained".into();
+    assert_eq!(
+        empty.compare_candidate_known(&corrupt).err(),
+        Some(Error::CanonicalIntegrity)
+    );
     let mut r = raw(&p, p.labels[0], &[1, 8]);
     let mut v: Value = serde_json::from_str(&r.parts[0].raw_body).unwrap();
     v["bars"][0]["close"]["value"] = json!("2005");
@@ -292,6 +302,87 @@ fn mandatory_rest_cannot_erase_known_m1_and_price_revision_is_explicit() {
     r.parts[0].response_sha256 = crate::digest(r.parts[0].raw_body.as_bytes());
     let revised = Slot::rest(&p, p.labels[0], r, Utc::now().timestamp_millis()).unwrap();
     assert_eq!(revised.compare_known(&known.m1).unwrap(), 1);
+}
+
+#[test]
+#[ignore = "requires explicit original public snapshot, no provider or Redis"]
+fn original_overnight_snapshot_still_passes_strict_rust_validation() {
+    let path =
+        std::env::var("FINAM_MD_ACCEPTED_SNAPSHOT").expect("explicit original public snapshot");
+    let raw = std::fs::read(path).unwrap();
+    assert_eq!(
+        crate::digest(&raw),
+        "c3ebda34ccb18e85be30137da889a732a4772e65d6a6d55fef3ec426aeae4dee"
+    );
+    let snapshot: Value = serde_json::from_slice(&raw).unwrap();
+    let mut totals = [0; 3];
+    for instrument in [
+        ShadowInstrument::Imoexf,
+        ShadowInstrument::Usdrubf,
+        ShadowInstrument::Riz6,
+    ] {
+        let key = format!(
+            "finam_md_v1:md-gateway-overnight-20261130-r1:{}",
+            instrument.symbol().to_ascii_lowercase()
+        );
+        let decode = |kind: &str| {
+            snapshot["streams"][format!("{key}:{kind}")]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let sessions = decode("sessions")
+            .iter()
+            .map(|r| serde_json::from_str::<Session>(r[1]["payload"].as_str().unwrap()).unwrap())
+            .collect::<Vec<_>>();
+        let plans = sessions
+            .iter()
+            .filter_map(|s| {
+                if let Session::Plan(p) = s {
+                    Some((p.day_start_ms, p.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let mut slots = Vec::new();
+        for row in decode("m10") {
+            let s: Slot = serde_json::from_str(row[1]["payload"].as_str().unwrap()).unwrap();
+            s.validate(&plans[&s.day_start_ms]).unwrap();
+            assert_eq!(s.fingerprint().unwrap(), row[1]["values_sha256"]);
+            slots.push(s);
+            totals[1] += 1;
+        }
+        for row in decode("m1") {
+            let record: crate::publication::Record =
+                serde_json::from_str(row[1]["payload"].as_str().unwrap()).unwrap();
+            record.validate(instrument).unwrap();
+            assert_eq!(record.values_hash().unwrap(), row[1]["values_sha256"]);
+            totals[0] += 1;
+        }
+        for session in sessions {
+            match session {
+                Session::Plan(p) => p.validate().unwrap(),
+                Session::Eod(e) => {
+                    e.validate().unwrap();
+                    let rows = slots
+                        .iter()
+                        .filter(|s| s.day_start_ms == e.plan.day_start_ms)
+                        .cloned()
+                        .collect();
+                    assert_eq!(
+                        Eod::build(e.plan.clone(), rows, e.completed_at_ms).unwrap(),
+                        e
+                    );
+                }
+            }
+            totals[2] += 1;
+        }
+    }
+    assert_eq!(totals, [2756, 358, 9]);
+    println!(
+        "ORIGINAL_SNAPSHOT_STRICT_RUST_PASS m1=2756 m10=358 sessions=9 unchanged=true finam=false"
+    );
 }
 #[test]
 fn closed_day_has_no_fake_inventory_and_weekend_trading_is_not_filtered() {

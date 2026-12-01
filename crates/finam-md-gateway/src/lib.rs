@@ -35,6 +35,8 @@ pub enum Error {
     Calendar,
     InventoryChanged,
     ProjectionChanged,
+    /// Unpublished candidate inputs diverged; never used for retained corruption.
+    CandidateInputsChanged,
 }
 impl Error {
     pub fn retryable(self) -> bool {
@@ -51,6 +53,7 @@ impl Error {
                 | Self::RedisUnavailable
                 | Self::InventoryChanged
                 | Self::ProjectionChanged
+                | Self::CandidateInputsChanged
         )
     }
 }

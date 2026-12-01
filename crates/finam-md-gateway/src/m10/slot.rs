@@ -27,6 +27,18 @@ impl Coverage {
             && self.through_ms >= label + 600000
             && self.observed_at_ms >= self.through_ms + 1000
     }
+    /// Eligibility of fresh preparation only. Retained Slot::validate stays strict.
+    pub fn supports(&self, label: i64, rows: &[Record], now: i64) -> bool {
+        self.covers(label)
+            && self.observed_at_ms <= now
+            && !rows.is_empty()
+            && rows.iter().all(|r| {
+                r.source == Origin::WsObserved
+                    && r.connection_generation == self.generation
+                    && r.received_at_ms >= self.from_ms
+                    && r.finalized_at_ms <= self.observed_at_ms
+            })
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(
@@ -56,6 +68,20 @@ pub(crate) struct Slot {
     pub checked_at: chrono::DateTime<chrono::Utc>,
 }
 impl Slot {
+    /// Only an admitted, not-yet-published candidate can be retried for missing
+    /// labels. Invalid known records are still fatal, never reclassified.
+    pub fn compare_candidate_known(&self, known: &[Record]) -> Result<usize> {
+        for old in known {
+            old.validate(self.instrument)?;
+        }
+        if known
+            .iter()
+            .any(|old| !self.m1.iter().any(|r| r.open_ms == old.open_ms))
+        {
+            return Err(Error::CandidateInputsChanged);
+        }
+        self.compare_known(known)
+    }
     /// A mandatory snapshot cannot erase an already known minute. Changed
     /// prices remain explicit revisions, not a silent mutation of M1 history.
     pub fn compare_known(&self, known: &[Record]) -> Result<usize> {

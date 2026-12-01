@@ -7,6 +7,7 @@ use broker_finam::{
 };
 use serde_json::{json, Value};
 mod process;
+mod resilience;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -156,6 +157,7 @@ struct State {
     live_peers: AtomicUsize,
     failures: AtomicUsize,
     http_mode: AtomicUsize,
+    ws_mode: AtomicUsize,
     disconnect: Notify,
     history_entered: Notify,
     history_release: Notify,
@@ -187,6 +189,7 @@ impl Fixture {
             live_peers: AtomicUsize::new(0),
             failures: AtomicUsize::new(0),
             http_mode: AtomicUsize::new(0),
+            ws_mode: AtomicUsize::new(0),
             disconnect: Notify::new(),
             history_entered: Notify::new(),
             history_release: Notify::new(),
@@ -342,6 +345,16 @@ async fn http_peer(mut socket: TcpStream, state: Arc<State>) {
                 .map(bar)
                 .collect();
             }
+            if state.http_mode.load(Ordering::SeqCst) == 9 {
+                let base = crate::m10::calendar::day_start(Utc::now().timestamp_millis()).unwrap()
+                    - 86400000
+                    + 10 * 3600000;
+                rows = [base + 60000]
+                    .into_iter()
+                    .filter(|t| *t >= start && *t < end)
+                    .map(bar)
+                    .collect();
+            }
             if state.http_mode.load(Ordering::SeqCst) == 6 {
                 rows.clear();
             }
@@ -351,14 +364,14 @@ async fn http_peer(mut socket: TcpStream, state: Arc<State>) {
             if state.http_mode.load(Ordering::SeqCst) == 3 {
                 json!({"symbol":"IMOEXF@RTSX"})
             } else {
-                json!({"symbol":"IMOEXF@RTSX","bars":rows})
+                json!({"symbol":u.path().split('/').nth(3).unwrap(),"bars":rows})
             }
         }
-        ("GET", "/v1/assets/IMOEXF@RTSX/schedule") => {
+        ("GET", path) if path.starts_with("/v1/assets/") && path.ends_with("/schedule") => {
             let base = crate::m10::calendar::day_start(Utc::now().timestamp_millis()).unwrap()
                 - 86400000
                 + 10 * 3600000;
-            json!({"symbol":"IMOEXF@RTSX","sessions":[{"type":if state.http_mode.load(Ordering::SeqCst)==5{"UNKNOWN_SESSION"}else{"CORE_TRADING"},"interval":{
+            json!({"symbol":path.split('/').nth(3).unwrap(),"sessions":[{"type":if state.http_mode.load(Ordering::SeqCst)==5{"UNKNOWN_SESSION"}else{"CORE_TRADING"},"interval":{
                 "start_time":DateTime::<Utc>::from_timestamp_millis(base).unwrap().to_rfc3339(),
                 "end_time":DateTime::<Utc>::from_timestamp_millis(base+if state.http_mode.load(Ordering::SeqCst)==8{2400000}else{1800000}).unwrap().to_rfc3339(),
             }}]})
@@ -399,7 +412,7 @@ async fn m10_http_barrier_detects_m1_arriving_during_rest() {
     db.append_session(&Session::Plan(p.clone())).await.unwrap();
     let j = Arc::new(Journal::new("fixture-r1-rest-race-not-finam".into(), i));
     let (_coverage, rx) = watch::channel(None);
-    let (_stop, stop) = watch::channel(false);
+    let (stop_tx, stop) = watch::channel(false);
     let task = tokio::spawn(crate::m10::run(
         c.clone(),
         fixture.upstream.clone(),
@@ -429,13 +442,10 @@ async fn m10_http_barrier_detects_m1_arriving_during_rest() {
     healthy.publish(&other).await.unwrap();
     assert_eq!(healthy.checkpoint().await.unwrap(), Some(other));
     fixture.state.history_release.notify_one();
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(3), task)
-            .await
-            .unwrap()
-            .unwrap()
-            .err(),
-        Some(Error::CanonicalIntegrity)
+    resilience::wait_event(&j, "M10_RECOVERING").await;
+    assert!(
+        !task.is_finished(),
+        "candidate divergence became a terminal HOLD"
     );
     assert!(db.slot_tail().await.unwrap().is_none());
     assert!(matches!(
@@ -446,7 +456,13 @@ async fn m10_http_barrier_detects_m1_arriving_during_rest() {
         .fixture_lines()
         .iter()
         .any(|v| v["event"] == "M10_EMPTY_CONFIRMED" || v["event"] == "EOD_ACCOUNTED"));
-    println!("R1_HTTP_RACE_PASS delayed_rest=true new_known_m1=true no_false_empty_or_eod=true healthy_peer_progress=true finam=false");
+    fixture.state.http_mode.store(9, Ordering::SeqCst);
+    resilience::wait_event(&j, "M10_PUBLISHED").await;
+    stop_tx.send(true).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(writer.checkpoint().await.unwrap(), Some(row));
+    assert_eq!(db.slot_tail().await.unwrap().unwrap().open_ms, p.labels[0]);
+    println!("CANDIDATE_HTTP_RACE_PASS rebuilt_after_rest=true no_false_empty=true prefix_immutable=true healthy_peer_progress=true finam=false");
 }
 
 #[tokio::test]
@@ -537,11 +553,21 @@ async fn ws_peer(socket: TcpStream, state: Arc<State>) {
     let v: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(v["action"], "SUBSCRIBE");
     assert_eq!(v["type"], "BARS");
-    assert_eq!(v["data"]["symbol"], "IMOEXF@RTSX");
+    let symbol = v["data"]["symbol"].as_str().unwrap();
+    assert!(matches!(symbol, "IMOEXF@RTSX" | "USDRUBF@RTSX"));
     assert!(v["token"].as_str().unwrap().starts_with("dummy-access-"));
+    let mode = state.ws_mode.load(Ordering::SeqCst);
+    if connection == 1 && matches!(mode, 1..=3) || mode == 4 && symbol == "IMOEXF@RTSX" {
+        match mode {
+            1=>ws.send(Message::Text(json!({"type":"EVENT","eventInfo":{"event":"CONNECTION_CLOSED"}}).to_string())).await.unwrap(),
+            3=>ws.send(Message::Binary(b"private-binary-do-not-log".to_vec())).await.unwrap(),
+            _=>ws.send(Message::Text(json!({"type":"ERROR","errorInfo":{"message":"private-provider-echo-do-not-log","code":14}}).to_string())).await.unwrap(),
+        }
+        return;
+    }
     let label = state.cut - if connection == 1 { 120000 } else { 60000 };
     ws.send(Message::Text(json!({"type":"DATA","subscriptionType":"BARS","subscriptionKey":format!("fixture-binding-{connection}"),
-        "payload":{"symbol":"IMOEXF@RTSX","timeframe":"TIME_FRAME_M1","bars":[bar(label)]}}).to_string())).await.unwrap();
+        "payload":{"symbol":symbol,"timeframe":"TIME_FRAME_M1","bars":[bar(label)]}}).to_string())).await.unwrap();
     loop {
         tokio::select! {
             _=state.disconnect.notified()=>{state.stage.store(1,Ordering::SeqCst);let _=ws.close(None).await;return},

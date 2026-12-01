@@ -339,18 +339,34 @@ async fn pump(
          message=ws.next()=>{
           let message=message.ok_or(Error::Closed)?.map_err(|_|Error::Read)?;let now=Utc::now();last_rx=now.timestamp_millis();
           match message {
-           Message::Text(text)=>match p.receive(&text,now)?{
+           Message::Text(text)=>{
+            let observed = match p.receive_diagnosed(&text,now) {
+             Ok(value)=>value,
+             Err(rejected)=>{
+              j.emit_bounded(Event::ProtocolRejected,gen,Details{auth_generation:Some(grant.generation),protocol:Some(rejected.diagnostic),..Default::default()})?;
+              return Err(rejected.error);
+             }
+            };
+            match observed {
             Observed::Handshake=>{j.emit(Event::Handshake,gen,Details::default())?;if now.timestamp_millis()>=grant.expires_at_ms-1000{return Err(Error::AuthUnavailable)}let request=broker_finam::build_ws_subscribe_bars_request(i.venue_symbol(),"TIME_FRAME_M1",&grant.token);tokio::time::timeout(Duration::from_secs(2),ws.send(Message::Text(request.to_string()))).await.map_err(|_|Error::Send)?.map_err(|_|Error::Send)?;p.sent()?;sent.store(true,Ordering::SeqCst);j.emit(Event::SubscribeSent,gen,Details::default())?;},
-            Observed::Closed=>return Err(Error::Closed),Observed::Ignored=>{},
+            Observed::Closed=>{
+             j.emit_bounded(Event::ProtocolControl,gen,Details{auth_generation:Some(grant.generation),protocol:Some(crate::protocol::Diagnostic::new(crate::protocol::Stage::Control,crate::protocol::Reason::SessionClosed,crate::protocol::FrameKind::Text,text.len(),Error::Closed)),..Default::default()})?;
+             return Err(Error::Closed);
+            },Observed::Ignored=>{},
             Observed::Bars{bound_now,rows,snapshot_rows}=>{
              if bound_now{j.emit(Event::BarsSubscriptionBound,gen,Details::default())?;}
              j.emit(Event::BarsReceived,gen,Details{rows:Some(rows.len()),first_open_ms:rows.iter().map(|b|b.open_ts.timestamp_millis()).min(),last_open_ms:rows.iter().map(|b|b.open_ts.timestamp_millis()).max(),received_at_ms:Some(last_rx),history_snapshot_rows:Some(snapshot_rows),..Default::default()})?;
              tx.try_send(Batch{rows,received:last_rx,bound:true}).map_err(|_|Error::Backpressure)?;
             },
-           },
+           }},
            Message::Ping(_)=>{tokio::time::timeout(Duration::from_secs(2),ws.flush()).await.map_err(|_|Error::Send)?.map_err(|_|Error::Send)?;},
            Message::Pong(payload)=>{if pong.as_ref().is_some_and(|(_,p)|p==&payload){pong=None;}},
-           Message::Close(_)=>return Err(Error::Closed),_=>return Err(Error::Protocol),
+           Message::Close(_)=>return Err(Error::Closed),
+           other=>{
+            let (kind,size)=match other {Message::Binary(b)=>(crate::protocol::FrameKind::Binary,b.len()),_=>(crate::protocol::FrameKind::Other,0)};
+            j.emit_bounded(Event::ProtocolRejected,gen,Details{auth_generation:Some(grant.generation),protocol:Some(crate::protocol::Diagnostic::new(crate::protocol::Stage::Pump,crate::protocol::Reason::MessageKind,kind,size,Error::Protocol)),..Default::default()})?;
+            return Err(Error::Protocol);
+           },
           }
          }
         }

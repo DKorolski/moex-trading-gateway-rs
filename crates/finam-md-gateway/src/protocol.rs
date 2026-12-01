@@ -6,8 +6,93 @@ use broker_core::{
 };
 use broker_finam::{FinamWsEnvelope, ShadowInstrument};
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 use serde_json::Value;
 pub(crate) mod strict;
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Stage {
+    Envelope,
+    Control,
+    Identity,
+    Payload,
+    Mapper,
+    Pump,
+}
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Reason {
+    TooLarge,
+    StrictJson,
+    EnvelopeShape,
+    BrokerError,
+    RepeatedHandshake,
+    UnexpectedEnvelope,
+    MissingBinding,
+    ForeignBinding,
+    MissingPayload,
+    ForeignSymbol,
+    Timeframe,
+    BarsShape,
+    SnapshotFlag,
+    MapperDto,
+    Numeric,
+    Range,
+    MappedEvent,
+    MessageKind,
+    SessionClosed,
+}
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FrameKind {
+    Text,
+    Binary,
+    Other,
+}
+/// Only closed enums, lengths and match flags; no provider strings/raw frames,
+/// auth data, subscription keys or their potentially sensitive contents.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Diagnostic {
+    pub stage: Stage,
+    pub reason: Reason,
+    pub frame_kind: FrameKind,
+    pub frame_bytes: usize,
+    pub binding_matches: Option<bool>,
+    pub symbol_matches: Option<bool>,
+    pub retryable: bool,
+}
+impl Diagnostic {
+    pub fn new(
+        stage: Stage,
+        reason: Reason,
+        frame_kind: FrameKind,
+        frame_bytes: usize,
+        error: Error,
+    ) -> Self {
+        Self {
+            stage,
+            reason,
+            frame_kind,
+            frame_bytes,
+            binding_matches: match reason {
+                Reason::ForeignBinding => Some(false),
+                _ if matches!(stage, Stage::Payload | Stage::Mapper) => Some(true),
+                _ => None,
+            },
+            symbol_matches: match reason {
+                Reason::ForeignSymbol => Some(false),
+                _ if stage == Stage::Mapper => Some(true),
+                _ => None,
+            },
+            retryable: error.retryable(),
+        }
+    }
+}
+#[derive(Debug)]
+pub struct Rejection {
+    pub error: Error,
+    pub diagnostic: Diagnostic,
+}
 #[derive(serde::Deserialize)]
 struct Flag {
     #[serde(default, alias = "isDataSnapshot")]
@@ -52,13 +137,26 @@ impl Protocol {
         self.sent
     }
     pub fn receive(&mut self, text: &str, now: DateTime<Utc>) -> Result<Observed> {
+        self.receive_diagnosed(text, now).map_err(|r| r.error)
+    }
+    pub fn receive_diagnosed(
+        &mut self,
+        text: &str,
+        now: DateTime<Utc>,
+    ) -> std::result::Result<Observed, Rejection> {
+        let reject = |stage, reason, error| Rejection {
+            error,
+            diagnostic: Diagnostic::new(stage, reason, FrameKind::Text, text.len(), error),
+        };
         if text.len() > 256 * 1024 {
-            return Err(Error::Protocol);
+            return Err(reject(Stage::Envelope, Reason::TooLarge, Error::Protocol));
         }
-        let e: FinamWsEnvelope =
-            serde_json::from_value(strict::parse(text)?).map_err(|_| Error::Protocol)?;
+        let e: FinamWsEnvelope = serde_json::from_value(
+            strict::parse(text).map_err(|e| reject(Stage::Envelope, Reason::StrictJson, e))?,
+        )
+        .map_err(|_| reject(Stage::Envelope, Reason::EnvelopeShape, Error::Protocol))?;
         if e.envelope_type == "ERROR" || e.error_info.as_ref().is_some_and(|v| !v.is_null()) {
-            return Err(Error::Protocol);
+            return Err(reject(Stage::Control, Reason::BrokerError, Error::Protocol));
         }
         if e.envelope_type == "EVENT" {
             return match e
@@ -72,65 +170,100 @@ impl Protocol {
                     Ok(Observed::Handshake)
                 }
                 Some("CONNECTION_CLOSED") => Ok(Observed::Closed),
-                Some("HANDSHAKE_SUCCESS") => Err(Error::Protocol),
+                Some("HANDSHAKE_SUCCESS") => Err(reject(
+                    Stage::Control,
+                    Reason::RepeatedHandshake,
+                    Error::Protocol,
+                )),
                 _ => Ok(Observed::Ignored),
             };
         }
         if !self.sent || e.envelope_type != "DATA" || e.subscription_type.as_deref() != Some("BARS")
         {
-            return Err(Error::Protocol);
+            return Err(reject(
+                Stage::Envelope,
+                Reason::UnexpectedEnvelope,
+                Error::Protocol,
+            ));
         }
         let key = e
             .subscription_key
             .as_deref()
             .filter(|k| !k.is_empty() && k.len() <= 256)
-            .ok_or(Error::Protocol)?;
+            .ok_or_else(|| reject(Stage::Identity, Reason::MissingBinding, Error::Protocol))?;
         if self.key.as_deref().is_some_and(|old| old != key) {
-            return Err(Error::Protocol);
+            return Err(reject(
+                Stage::Identity,
+                Reason::ForeignBinding,
+                Error::Protocol,
+            ));
         }
         let body = match &e.payload {
-            Some(Value::String(s)) => strict::parse(s)?,
+            Some(Value::String(s)) => {
+                strict::parse(s).map_err(|e| reject(Stage::Payload, Reason::StrictJson, e))?
+            }
             Some(v) => v.clone(),
-            _ => return Err(Error::Protocol),
+            _ => {
+                return Err(reject(
+                    Stage::Payload,
+                    Reason::MissingPayload,
+                    Error::Protocol,
+                ))
+            }
         };
-        if body.get("symbol").and_then(Value::as_str) != Some(self.instrument.venue_symbol())
-            || body.get("timeframe").is_some_and(|x| x != "TIME_FRAME_M1")
-        {
-            return Err(Error::Protocol);
+        if body.get("symbol").and_then(Value::as_str) != Some(self.instrument.venue_symbol()) {
+            return Err(reject(
+                Stage::Identity,
+                Reason::ForeignSymbol,
+                Error::Protocol,
+            ));
+        }
+        if body.get("timeframe").is_some_and(|x| x != "TIME_FRAME_M1") {
+            return Err(reject(Stage::Payload, Reason::Timeframe, Error::Protocol));
         }
         let values = match (body.get("bars"), body.get("bar")) {
             (Some(x), None) | (None, Some(x)) => x
                 .as_array()
                 .filter(|x| !x.is_empty() && x.len() <= 512)
-                .ok_or(Error::Protocol)?,
-            _ => return Err(Error::Protocol),
+                .ok_or_else(|| reject(Stage::Payload, Reason::BarsShape, Error::Protocol))?,
+            _ => return Err(reject(Stage::Payload, Reason::BarsShape, Error::Protocol)),
         };
         let flags = values
             .iter()
             .map(|v| {
                 serde_json::from_value::<Flag>(v.clone())
                     .map(|f| f.is_data_snapshot)
-                    .map_err(|_| Error::Protocol)
+                    .map_err(|_| reject(Stage::Payload, Reason::SnapshotFlag, Error::Protocol))
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<std::result::Result<Vec<_>, Rejection>>()?;
         let events = broker_finam::map_ws_market_data_events(
             &e,
             Some(self.instrument.venue_symbol()),
             60,
             now,
         )
-        .map_err(|_| Error::Protocol)?;
+        .map_err(|_| reject(Stage::Mapper, Reason::MapperDto, Error::Protocol))?;
         if events.len() != flags.len() {
-            return Err(Error::Protocol);
+            return Err(reject(Stage::Mapper, Reason::MappedEvent, Error::Protocol));
         }
         let mut rows = Vec::new();
         for event in events {
             let MarketDataEvent::Bar(mut b) = event else {
-                return Err(Error::Protocol);
+                return Err(reject(Stage::Mapper, Reason::MappedEvent, Error::Protocol));
             };
             b.instrument = self.instrument.instrument();
             b.is_final = false;
-            check(&b, self.instrument, now)?;
+            check(&b, self.instrument, now).map_err(|e| {
+                reject(
+                    Stage::Mapper,
+                    if e == Error::Numeric {
+                        Reason::Numeric
+                    } else {
+                        Reason::Range
+                    },
+                    e,
+                )
+            })?;
             rows.push(b)
         }
         let bound_now = self.key.is_none();
@@ -266,5 +399,63 @@ mod tests {
         let mut v = frame();
         v["subscriptionKey"] = "other".into();
         assert!(p.receive(&v.to_string(), t).is_err());
+    }
+    #[test]
+    fn rejecting_branches_are_typed_sanitized_and_fail_closed() {
+        let at = Utc.with_ymd_and_hms(2026, 11, 26, 8, 1, 5).unwrap();
+        for (mode, reason, error) in [
+            (0, Reason::ForeignBinding, Error::Protocol),
+            (1, Reason::ForeignSymbol, Error::Protocol),
+            (2, Reason::Numeric, Error::Numeric),
+            (3, Reason::Range, Error::Range),
+            (4, Reason::MapperDto, Error::Protocol),
+            (5, Reason::SnapshotFlag, Error::Protocol),
+            (6, Reason::BarsShape, Error::Protocol),
+        ] {
+            let mut parser = ready();
+            parser.receive(&frame().to_string(), at).unwrap();
+            let mut value = frame();
+            match mode {
+                0 => value["subscriptionKey"] = "do-not-log-secret-binding".into(),
+                1 => value["payload"]["symbol"] = "foreign-private-symbol".into(),
+                2 => value["payload"]["bars"][0]["close"] = "2000.1".into(),
+                3 => value["payload"]["bars"][0]["timestamp"] = "2026-11-26T09:00:00Z".into(),
+                4 => value["payload"]["bars"][0]["open"] = "private-non-decimal".into(),
+                5 => value["payload"]["bars"][0]["is_data_snapshot"] = "private-not-bool".into(),
+                _ => value["payload"]["bars"] = serde_json::json!([]),
+            }
+            let rejected = parser
+                .receive_diagnosed(&value.to_string(), at)
+                .err()
+                .unwrap();
+            assert_eq!(rejected.diagnostic.reason, reason, "{mode}");
+            assert_eq!(rejected.error, error, "{mode}");
+            assert!(!rejected.error.retryable());
+            let diagnostic = serde_json::to_string(&rejected.diagnostic).unwrap();
+            assert!(!diagnostic.contains("private"));
+            assert!(!diagnostic.contains("do-not-log"));
+            assert!(diagnostic.len() < 400);
+        }
+        for raw in [
+            r#"{"type":"ERROR","errorInfo":{"message":"private-secret-do-not-log","code":14}}"#,
+            r#"{"type":"DATA","type":"ERROR"}"#,
+        ] {
+            let rejected = ready().receive_diagnosed(raw, at).err().unwrap();
+            assert_eq!(rejected.error, Error::Protocol);
+            assert!(!rejected.diagnostic.retryable);
+            assert!(!serde_json::to_string(&rejected.diagnostic)
+                .unwrap()
+                .contains("private-secret"));
+        }
+        let mut parser = ready();
+        assert!(matches!(
+            parser.receive_diagnosed(
+                r#"{"type":"EVENT","eventInfo":{"event":"CONNECTION_CLOSED"}}"#,
+                at
+            ),
+            Ok(Observed::Closed)
+        ));
+        assert!(Error::Closed.retryable());
+        assert!(!Error::Protocol.retryable());
     }
 }

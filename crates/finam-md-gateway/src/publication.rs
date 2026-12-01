@@ -273,12 +273,6 @@ impl Publisher {
             tokens,
         })
     }
-    pub(crate) async fn range(&self, start: i64, end: i64) -> Result<Vec<Record>> {
-        if end - start != 600000 {
-            return Err(Error::Range);
-        }
-        self.known_range(start, end).await
-    }
     pub(crate) async fn known_range(&self, start: i64, end: i64) -> Result<Vec<Record>> {
         if start % 60000 != 0 || end % 60000 != 0 || end <= start || end - start > 900000 {
             return Err(Error::Range);

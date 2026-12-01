@@ -28,10 +28,18 @@ GATES = [
     "m10_http_barrier_detects_m1_arriving_during_rest",
     "refreshed_inventory_after_eod_is_explicit_conflict_without_rewrite",
     "m10_script_write_failure_never_exposes_uncheckpointed_slot",
+    "stale_or_mixed_ws_proof_uses_real_rest_preparation",
+    "persistent_missing_known_exhausts_original_600_second_budget",
+    "stop_interrupts_both_candidate_rest_and_retry_sleep",
+    "corrupt_retained_m1_is_not_candidate_retry_or_rest_fallback",
+    "allowed_session_close_rebinds_but_unknown_error_and_binary_hold",
+    "protocol_hold_does_not_stop_healthy_peer_worker",
+    "temporarily_incomplete_rest_converges_without_rewriting_known",
 ]
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--output", type=Path, required=True, help="New evidence directory, never overwritten")
+    ap.add_argument("--accepted-snapshot", type=Path, help="Original public R1 snapshot for strict Rust format compatibility replay")
     args = ap.parse_args()
     server = shutil.which("redis-server")
     if not server:
@@ -85,7 +93,11 @@ def main():
             else:
                 raise RuntimeError("disposable Redis readiness timeout")
             env = dict(os.environ, FINAM_MD_TEST_REDIS_URL=f"redis://127.0.0.1:{port}/15")
-            for gate in GATES:
+            gates=list(GATES)
+            if args.accepted_snapshot:
+                env["FINAM_MD_ACCEPTED_SNAPSHOT"]=str(args.accepted_snapshot.resolve())
+                gates.append("original_overnight_snapshot_still_passes_strict_rust_validation")
+            for gate in gates:
                 p = run(gate, ["cargo", "test", "-p", "finam-md-gateway", "--offline", "--locked",
                     gate, "--", "--ignored", "--nocapture", "--test-threads=1"], env)
                 if not re.search(rb"test result: ok\. 1 passed;", p.stdout):
@@ -131,7 +143,8 @@ def main():
         raise RuntimeError("source changed during qualification")
     put("SUMMARY.json", json.dumps({"status": "PASS_LOCAL_MD_M1_M10_NOT_OPERATIONAL_ACCEPTANCE",
         "normal_tests": int(re.search(rb"test result: ok\. (\d+) passed;", normal.stdout).group(1)),
-        "explicit_integration_gates": GATES, "fixture_helpers_not_counted": True,
+        "explicit_integration_gates": gates, "fixture_helpers_not_counted": True,
+        "original_snapshot_strict_rust_replayed": bool(args.accepted_snapshot),
         "source_sha256": before, "traces": traces, "finam_calls": 0, "vps_mutations": 0,
         "process_restart_tested": True, "actual_redis_reply_loss_tested": True,
         "linux_release": False, "m10_eod_implemented": True,

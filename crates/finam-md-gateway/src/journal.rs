@@ -41,9 +41,23 @@ pub enum Event {
     LateBarObserved,
     EodInventoryConflict,
     TransportObserving,
+    CandidateDiverged,
+    ProtocolRejected,
+    ProtocolControl,
+}
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CandidateStage {
+    InventoryReread,
+    CoverageReread,
+    RestMissingKnown,
 }
 #[derive(Default, Serialize)]
 pub struct Details {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_stage: Option<CandidateStage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<crate::protocol::Diagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub full_day_attested: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -85,6 +99,9 @@ pub struct Journal {
     seq: AtomicU64,
     start: Instant,
     pid: u32,
+    candidate_diagnostics: AtomicU64,
+    protocol_rejections: AtomicU64,
+    protocol_controls: AtomicU64,
     #[cfg(test)]
     lines: std::sync::Mutex<Vec<serde_json::Value>>,
 }
@@ -96,6 +113,9 @@ impl Journal {
             seq: AtomicU64::new(0),
             start: Instant::now(),
             pid: std::process::id(),
+            candidate_diagnostics: AtomicU64::new(0),
+            protocol_rejections: AtomicU64::new(0),
+            protocol_controls: AtomicU64::new(0),
             #[cfg(test)]
             lines: std::sync::Mutex::new(Vec::new()),
         }
@@ -123,6 +143,27 @@ impl Journal {
             .lock()
             .unwrap()
             .push(serde_json::from_slice(&b).unwrap());
+        Ok(())
+    }
+    /// At most 16 lines per class (candidate/rejection/control), instrument/process.
+    /// Repeated recoverable controls cannot exhaust rejecting-branch diagnostics.
+    /// Suppression allocates no sequence number and does not alter retry policy.
+    pub fn emit_bounded(&self, event: Event, generation: u64, details: Details) -> Result<()> {
+        let budget = if event == Event::CandidateDiverged {
+            &self.candidate_diagnostics
+        } else if event == Event::ProtocolControl {
+            &self.protocol_controls
+        } else {
+            &self.protocol_rejections
+        };
+        if budget
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < 16).then_some(n + 1)
+            })
+            .is_ok()
+        {
+            self.emit(event, generation, details)?;
+        }
         Ok(())
     }
     #[cfg(test)]
@@ -156,5 +197,45 @@ mod tests {
             assert_eq!(v["orders"], false);
             assert!(v.get("token").is_none());
         }
+    }
+    #[test]
+    fn diagnostics_have_independent_fixed_caps_without_sequence_gaps() {
+        let j = Journal::new("x".repeat(80), ShadowInstrument::Imoexf);
+        for event in [
+            Event::CandidateDiverged,
+            Event::ProtocolControl,
+            Event::ProtocolRejected,
+        ] {
+            for _ in 0..100 {
+                j.emit_bounded(
+                    event,
+                    u64::MAX,
+                    Details {
+                        timeframe_seconds: Some(600),
+                        candidate_stage: Some(CandidateStage::RestMissingKnown),
+                        auth_generation: Some(u64::MAX),
+                        last_open_ms: Some(i64::MAX),
+                        rows: Some(usize::MAX),
+                        protocol: Some(crate::protocol::Diagnostic::new(
+                            crate::protocol::Stage::Identity,
+                            crate::protocol::Reason::ForeignBinding,
+                            crate::protocol::FrameKind::Text,
+                            262144,
+                            Error::Protocol,
+                        )),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+        }
+        let rows = j.fixture_lines();
+        assert_eq!(rows.len(), 48);
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(row["sequence"], index + 1);
+            assert!(serde_json::to_vec(row).unwrap().len() < 1024);
+        }
+        j.emit(Event::Stopped, 1, Details::default()).unwrap();
+        assert_eq!(j.fixture_lines().last().unwrap()["sequence"], 49);
     }
 }

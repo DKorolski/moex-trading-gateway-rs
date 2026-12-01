@@ -142,36 +142,8 @@ pub(crate) async fn run(
             if now < label + 601000 {
                 return Ok(());
             }
-            let terminal = next + 1 == plan.labels.len();
-            let proof = coverage.borrow().clone();
-            let rows = store.source.range(label, label + 600000).await?;
-            let candidate = if !terminal
-                && proof.as_ref().is_some_and(|p| p.covers(label))
-                && !rows.is_empty()
-                && rows
-                    .iter()
-                    .all(|r| r.source == crate::publication::Origin::WsObserved)
-            {
-                Slot::build(
-                    &plan,
-                    label,
-                    rows.clone(),
-                    Proof::Ws(proof.ok_or(Error::Range)?),
-                    chrono::Utc::now().timestamp_millis(),
-                )?
-            } else {
-                let start = chrono::DateTime::from_timestamp_millis(label).ok_or(Error::Range)?;
-                let end =
-                    chrono::DateTime::from_timestamp_millis(label + 600000).ok_or(Error::Range)?;
-                let request =
-                    broker_finam::sparse_m10::ClosedM1RequestPlan::new(start, end, vec![end])
-                        .map_err(|_| Error::Range)?;
-                let grant = upstream.grant().await?;
-                let raw = upstream.history(i, &grant.token, &request).await?;
-                Slot::rest(&plan, label, raw, chrono::Utc::now().timestamp_millis())?
-            };
-            let current = store.source.inventory(label, label + 600000).await?;
-            let revised = candidate.compare_known(&current.rows)?;
+            let (candidate, current, revised) =
+                prepare_candidate(&upstream, store, &plan, label, &coverage, &j).await?;
             if revised > 0 {
                 j.emit(
                     Event::RevisionObserved,
@@ -236,4 +208,78 @@ pub(crate) async fn run(
         };
         tokio::select! {biased;_=crate::service::wait_stop(&mut stop)=>return Ok(()),_=tokio::time::sleep(delay)=>{}}
     }
+}
+
+/// One finite preparation attempt. A divergent attempt is discarded completely;
+/// the caller's existing 600s Recovery rebuilds it, with STOP racing the attempt.
+/// No retained decode/Plan/hash/Slot validation errors are made retryable here.
+pub(crate) async fn prepare_candidate(
+    upstream: &Upstream,
+    store: &Store,
+    plan: &Plan,
+    label: i64,
+    coverage: &watch::Receiver<Option<Coverage>>,
+    journal: &Journal,
+) -> Result<(Slot, crate::publication::Inventory, usize)> {
+    let initial = store.source.inventory(label, label + 600000).await?;
+    let proof = coverage.borrow().clone();
+    let terminal = Some(&label) == plan.labels.last();
+    let candidate = if !terminal
+        && proof.as_ref().is_some_and(|p| {
+            p.supports(label, &initial.rows, chrono::Utc::now().timestamp_millis())
+        }) {
+        Slot::build(
+            plan,
+            label,
+            initial.rows.clone(),
+            Proof::Ws(proof.ok_or(Error::Range)?),
+            chrono::Utc::now().timestamp_millis(),
+        )?
+    } else {
+        let start = chrono::DateTime::from_timestamp_millis(label).ok_or(Error::Range)?;
+        let end = chrono::DateTime::from_timestamp_millis(label + 600000).ok_or(Error::Range)?;
+        let request = broker_finam::sparse_m10::ClosedM1RequestPlan::new(start, end, vec![end])
+            .map_err(|_| Error::Range)?;
+        let grant = upstream.grant().await?;
+        let raw = upstream
+            .history(plan.instrument, &grant.token, &request)
+            .await?;
+        Slot::rest(plan, label, raw, chrono::Utc::now().timestamp_millis())?
+    };
+    let current = store.source.inventory(label, label + 600000).await?;
+    let divergence = if initial.tokens != current.tokens {
+        Some(crate::journal::CandidateStage::InventoryReread)
+    } else if matches!(&candidate.proof, Proof::Ws(old) if !coverage.borrow().as_ref().is_some_and(|now|
+        now.generation == old.generation && now.supports(label, &current.rows, chrono::Utc::now().timestamp_millis())))
+    {
+        Some(crate::journal::CandidateStage::CoverageReread)
+    } else {
+        None
+    };
+    let revised = if divergence.is_none() {
+        match candidate.compare_candidate_known(&current.rows) {
+            Ok(n) => Some(n),
+            Err(Error::CandidateInputsChanged) => None,
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
+    };
+    if let Some(revised) = revised {
+        return Ok((candidate, current, revised));
+    }
+    journal.emit_bounded(
+        crate::journal::Event::CandidateDiverged,
+        0,
+        crate::journal::Details {
+            timeframe_seconds: Some(600),
+            last_open_ms: Some(label),
+            rows: Some(current.rows.len()),
+            candidate_stage: Some(
+                divergence.unwrap_or(crate::journal::CandidateStage::RestMissingKnown),
+            ),
+            ..Default::default()
+        },
+    )?;
+    Err(Error::CandidateInputsChanged)
 }

@@ -2,6 +2,13 @@ import unittest
 from zoneinfo import ZoneInfo
 from finam_md_log_view import render
 class LogView(unittest.TestCase):
+    def test_new_diagnostics_render_only_closed_vocabulary(self):
+        row=dict(schema='finam.md.lifecycle.v1',event='PROTOCOL_REJECTED',instrument='riz6',at_ms=1795680000000,connection_generation=12,details=dict(
+            auth_generation=90,protocol=dict(stage='IDENTITY',reason='FOREIGN_BINDING',frame_kind='TEXT',frame_bytes=123,binding_matches=False,retryable=False,raw='PRIVATE_DO_NOT_LOG')))
+        text=render(row,ZoneInfo('Europe/Moscow'))
+        self.assertIn('protocol_reason=FOREIGN_BINDING',text);self.assertIn('retryable=false',text);self.assertNotIn('PRIVATE',text)
+        row['details']['protocol']['reason']='PRIVATE_DO_NOT_LOG'
+        self.assertNotIn('PRIVATE',render(row,ZoneInfo('Europe/Moscow')))
     def test_transition_visible_but_unknown_private_fields_never_rendered(self):
         v=dict(schema='finam.md.lifecycle.v1',event='BARS_RECEIVED',instrument='imoexf',at_ms=1795680000000,connection_generation=2,account_id='DO_NOT_PRINT',details=dict(rows=1,token='DO_NOT_PRINT',reason='DO_NOT_PRINT'))
         text=render(v,ZoneInfo('Europe/Moscow'));self.assertIn('BARS_RECEIVED',text);self.assertIn('gen=2',text);self.assertIn('rows=1',text);self.assertNotIn('DO_NOT_PRINT',text)
