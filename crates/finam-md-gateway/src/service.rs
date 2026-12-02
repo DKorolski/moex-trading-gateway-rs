@@ -128,17 +128,43 @@ async fn supervise(c: Config, auth: Arc<Upstream>) -> Result<()> {
     c.validate()?;
     let c = Arc::new(c);
     let (stop, rx) = watch::channel(false);
+    let signal = operator_signal();
+    tokio::pin!(signal);
+    let runtime = if c.continuous.is_some() {
+        let token = crate::continuous::instance_token(&c)?;
+        let result = tokio::select! {biased;r=&mut signal=>{r?;None},r=crate::continuous::Runtime::open(&c,token.clone())=>Some(r)};
+        match result {
+            Some(result) => Some(result?),
+            None => {
+                crate::continuous::cancel_open(&c, &token)?;
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
     let mut tasks = tokio::task::JoinSet::new();
+    let mut workers = 0usize;
     for i in &c.instruments {
         let (c, a, s, r) = (c.clone(), auth.clone(), stop.clone(), rx.clone());
         let i = *i;
         let (coverage_tx, coverage_rx) = watch::channel(None);
-        let j = Arc::new(Journal::new(c.run_id.clone(), i));
-        if c.m10 {
+        let j = Arc::new(match &runtime {
+            Some(r) => Journal::continuous(c.run_id.clone(), i, r.clone()),
+            None => Journal::new(c.run_id.clone(), i),
+        });
+        if c.m10 && runtime.as_ref().map_or(true, |r| !r.held(i, 600)) {
+            workers += 1;
             let (c, a, s, r, j) = (c.clone(), auth.clone(), stop.clone(), rx.clone(), j.clone());
             tasks.spawn(async move {
                 let result = crate::m10::run(c, a, i, j.clone(), coverage_rx, r).await;
                 if let Err(e) = result {
+                    if let Some(r) = j.runtime() {
+                        if let Err(error) = r.latch(i, 600, e) {
+                            let _ = s.send(true);
+                            return (false, Err(error));
+                        }
+                    }
                     if matches!(e, Error::AuthBinding | Error::AuthLifetime | Error::Clock) {
                         let _ = s.send(true);
                     }
@@ -152,12 +178,22 @@ async fn supervise(c: Config, auth: Arc<Upstream>) -> Result<()> {
                         },
                     );
                 }
-                result
+                (false, result)
             });
         }
+        if runtime.as_ref().is_some_and(|r| r.held(i, 60)) {
+            continue;
+        }
+        workers += 1;
         tasks.spawn(async move {
-            let result = worker_feed(c, a, i, j.clone(), s, r, coverage_tx).await;
+            let result = worker_feed(c, a, i, j.clone(), s.clone(), r, coverage_tx).await;
             if let Err(e) = result {
+                if let Some(r) = j.runtime() {
+                    if let Err(error) = r.latch(i, 60, e) {
+                        let _ = s.send(true);
+                        return (false, Err(error));
+                    }
+                }
                 let _ = j.emit(
                     if matches!(e, Error::AuthBinding | Error::AuthLifetime | Error::Clock) {
                         Event::SecurityHold
@@ -171,39 +207,39 @@ async fn supervise(c: Config, auth: Arc<Upstream>) -> Result<()> {
                     },
                 );
             }
-            result
+            (false, result)
         });
     }
-    let timeout = tokio::time::sleep(Duration::from_secs(c.run_for_seconds));
+    if let Some(r) = &runtime {
+        let (r, s, rx) = (r.clone(), stop.clone(), rx.clone());
+        tasks.spawn(async move { (true, r.monitor(s, rx).await) });
+    }
+    let timeout = lifetime(c.run_for_seconds);
     tokio::pin!(timeout);
-    let signal = async {
-        #[cfg(unix)]
-        {
-            let mut term =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                    .map_err(|_| Error::Config)?;
-            tokio::select! {_=tokio::signal::ctrl_c()=>{},_=term.recv()=>{}}
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
-        }
-        Ok::<(), Error>(())
-    };
-    tokio::pin!(signal);
-    let mut failed = false;
+    let mut failed = runtime.as_ref().is_some_and(|r| r.has_holds());
+    let mut unclean = false;
     loop {
+        if workers == 0 {
+            break;
+        }
         tokio::select! {
          _=&mut timeout=>break,
          r=&mut signal=>{failed|=r.is_err();break},
-         next=tasks.join_next()=>match next {None=>break,Some(Ok(Ok(())))=>{},Some(Ok(Err(_)))|Some(Err(_))=>failed=true},
+         next=tasks.join_next()=>match next {
+             None=>break,
+             Some(Ok((monitor,result)))=>{
+                 failed|=result.is_err();
+                 if monitor {if result.is_err(){break}}else{workers=workers.saturating_sub(1)}
+             },
+             Some(Err(_))=>{failed=true;unclean=true;break},
+         },
          _=async{let mut r=rx.clone();while !*r.borrow_and_update(){if r.changed().await.is_err(){break}}}=>break,
         }
     }
     let _ = stop.send(true);
     let joined = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(r) = tasks.join_next().await {
-            if !matches!(r, Ok(Ok(()))) {
+            if !matches!(r, Ok((_, Ok(())))) {
                 failed = true;
             }
         }
@@ -212,13 +248,42 @@ async fn supervise(c: Config, auth: Arc<Upstream>) -> Result<()> {
     if joined.is_err() {
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
+        if let Some(r) = &runtime {
+            let _ = r.finish(false, true).await;
+        }
         return Err(Error::Stopped);
     }
+    if let Some(r) = &runtime {
+        r.finish(!unclean, failed).await?;
+    }
     if failed {
-        Err(Error::Protocol)
+        Err(if runtime.is_some() {
+            Error::LifecycleHold
+        } else {
+            Error::Protocol
+        })
     } else {
         Ok(())
     }
+}
+pub(crate) async fn lifetime(seconds: Option<u64>) {
+    match seconds {
+        Some(seconds) => tokio::time::sleep(Duration::from_secs(seconds)).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+async fn operator_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .map_err(|_| Error::Config)?;
+        tokio::select! {r=tokio::signal::ctrl_c()=>r.map_err(|_|Error::Config)?,_=term.recv()=>{}}
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await.map_err(|_| Error::Config)?;
+    }
+    Ok(())
 }
 
 async fn worker_feed(
@@ -567,9 +632,26 @@ async fn publish(
     progress: &AtomicBool,
     recovery: &crate::recovery::Recovery,
 ) -> Result<()> {
+    if !j.permits(60, r.open_ms, r.close_ms)? {
+        j.emit_bounded(
+            Event::PublicationVeto,
+            gen,
+            Details {
+                last_open_ms: Some(r.open_ms),
+                reason: Some(Error::CalendarVeto),
+                ..Default::default()
+            },
+        )?;
+        return Ok(());
+    }
     let receipt = p.publish_confirmed(r).await?;
     let event = match receipt.outcome {
         Published::Appended => {
+            if r.source == Origin::WsObserved {
+                if let Some(runtime) = j.runtime() {
+                    runtime.observed_ws(r.instrument, r.open_ms, r.received_at_ms)?;
+                }
+            }
             progress.store(true, Ordering::SeqCst);
             recovery.progressed();
             if r.source == Origin::WsObserved && r.received_at_ms > r.close_ms + 1000 {

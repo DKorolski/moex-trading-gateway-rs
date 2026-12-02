@@ -11,6 +11,7 @@ import socket
 import subprocess
 import tempfile
 import time
+import signal
 
 ROOT = Path(__file__).resolve().parents[1]
 GATES = [
@@ -38,6 +39,17 @@ GATES = [
     "inventory_regression_between_reads_is_fatal_not_candidate_retry",
     "inventory_floor_survives_cas_refusal_and_allows_only_append",
     "actor_keeps_inventory_floor_across_candidate_retry",
+    "continuous_actual_process_crash_is_not_clean_and_requires_explicit_ack",
+    "continuous_runtime_veto_and_disconnect_without_model_or_restart",
+    "continuous_persisted_protocol_hold_keeps_healthy_peers_and_survives_restart",
+    "continuous_retention_7_32_90_preserves_eod_reopen_and_open_plan",
+    "continuous_missing_marker_corruption_and_quota_never_reinitialize",
+    "continuous_retention_interruption_replays_exact_archive_and_floor",
+    "continuous_manual_rewrite_and_bounded_public_export_preserve_dataset",
+    "continuous_stop_during_auth_and_resync_is_orderly_not_crash_ack",
+    "continuous_partial_trim_acl_and_security_holds_are_not_false_success",
+    "continuous_aof_sigkill_restart_exact_resume_and_unexpected_empty_hold",
+    "continuous_capacity_7_days_m1_32_days_m10_three_instruments_and_aof_rewrite",
 ]
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
@@ -56,6 +68,12 @@ def main():
              ROOT / "crates/broker-finam/src/o2_readonly.rs",
              ROOT / "crates/broker-finam/src/o2_readonly/observed.rs",
              ROOT / "crates/broker-finam/src/o2_readonly/observed/primary.rs"]
+    paths.extend(sorted((ROOT / "deploy/finam-md-gateway/continuous-v1").rglob("*")))
+    paths.extend(ROOT / p for p in ("crates/finam-md-gateway/README.md", "scripts/test_finam_md_log_view.py",
+        "docs/stage-8/finam-md-continuous-lifecycle-plan-20261202.md",
+        "docs/stage-8/finam-md-continuous-source-20261202.md",
+        "docs/stage-8/finam-md-continuous-consumer-contract-20261202.md"))
+    paths=[p for p in paths if p.is_file() and '__pycache__' not in p.parts]
     def pins():
         return {p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
     before = pins()
@@ -64,7 +82,14 @@ def main():
             f.write(value)
     def run(name, command, env=None):
         began = time.monotonic()
-        p = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, timeout=180)
+        child = subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        try:
+            stdout, stderr = child.communicate(timeout=600)
+        except subprocess.TimeoutExpired:
+            os.killpg(child.pid, signal.SIGKILL)
+            stdout, stderr = child.communicate(timeout=5)
+            put(name+'.timeout.json', json.dumps({'timeout_seconds':600,'owned_process_group_killed':True}).encode())
+        p = subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
         put(name + ".stdout", p.stdout)
         put(name + ".stderr", p.stderr)
         put(name + ".json", json.dumps({"command": command, "exit_code": p.returncode,
@@ -133,11 +158,12 @@ def main():
             put("disposable-redis.stdout", out)
             put("disposable-redis.stderr", err)
             put("disposable-redis-cleanup.json", json.dumps({"pid": redis.pid, "exited": redis.poll() is not None,
-                "loopback": True, "persistence": "disabled-for-fixtures-only"}).encode())
+                "loopback": True, "persistence": "enabled-only-by-continuous-fixtures-in-owned-temporary-directory"}).encode())
     run("clippy", ["cargo", "clippy", "-p", "finam-md-gateway", "--all-targets", "--offline", "--locked", "--", "-D", "warnings"])
     run("regressions", ["cargo", "test", "-p", "broker-core", "-p", "broker-finam", "--lib", "--offline", "--locked"])
     run("format", ["cargo", "fmt", "-p", "finam-md-gateway", "--check"])
     run("log-view", ["python3", "-B", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_finam_md_log_view.py"])
+    run("continuous-envelope", ["python3", "-B", "-m", "unittest", "discover", "-s", "deploy/finam-md-gateway/continuous-v1", "-p", "test_*.py"])
     run("native-debug-build", ["cargo", "build", "-p", "finam-md-gateway", "--offline", "--locked"])
     binary = (ROOT / "target/debug/finam-md-gateway").read_bytes()
     if b"FINAM_MD_DRIVER_FIXTURE" in binary or b"dummy-fixture-not-a-real-key" in binary:

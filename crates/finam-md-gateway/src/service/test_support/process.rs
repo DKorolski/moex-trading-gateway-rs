@@ -6,10 +6,11 @@ use std::{
     sync::mpsc::{self, Receiver},
     thread,
 };
-struct Process {
+pub(super) struct Process {
     child: Child,
     reader: Option<thread::JoinHandle<Vec<String>>>,
     rx: Receiver<Value>,
+    pending: Vec<Value>,
 }
 impl Drop for Process {
     fn drop(&mut self) {
@@ -21,10 +22,10 @@ impl Drop for Process {
     }
 }
 impl Process {
-    fn start(c: &Config, wire: &Wire) -> Self {
+    pub(super) fn start(c: &Config, wire: &Wire) -> Self {
         let mut child=Command::new(std::env::current_exe().unwrap())
             .args(["service::test_support::process::fixture_driver_process","--exact","--ignored","--nocapture"])
-            .env("FINAM_MD_DRIVER_FIXTURE",json!({"redis":c.redis_url,"run":c.run_id,"http":wire.http_origin,"ws":wire.ws_origin,"m10":c.m10}).to_string())
+            .env("FINAM_MD_DRIVER_FIXTURE",json!({"redis":c.redis_url,"run":c.run_id,"http":wire.http_origin,"ws":wire.ws_origin,"m10":c.m10,"schema_version":c.schema_version,"continuous":c.continuous,"instruments":c.instruments}).to_string())
             .stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (tx, rx) = mpsc::channel();
@@ -47,18 +48,23 @@ impl Process {
             child,
             reader: Some(reader),
             rx,
+            pending: Vec::new(),
         }
     }
-    async fn ready(&mut self) -> Value {
+    pub(super) async fn ready(&mut self) -> Value {
         self.event("READY").await
     }
-    async fn event(&mut self, event: &str) -> Value {
+    pub(super) async fn event(&mut self, event: &str) -> Value {
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
+                if let Some(n) = self.pending.iter().position(|v| v["event"] == event) {
+                    return self.pending.remove(n);
+                }
                 while let Ok(v) = self.rx.try_recv() {
                     if v["event"] == event {
                         return v;
                     }
+                    self.pending.push(v);
                 }
                 assert!(
                     self.child.try_wait().unwrap().is_none(),
@@ -70,8 +76,10 @@ impl Process {
         .await
         .expect("gateway process READY timeout")
     }
-    async fn finish(&mut self, signal: i32) -> (ExitStatus, Vec<Value>) {
-        assert_eq!(unsafe { libc::kill(self.child.id() as i32, signal) }, 0);
+    pub(super) async fn finish(&mut self, signal: i32) -> (ExitStatus, Vec<Value>) {
+        if signal != 0 {
+            assert_eq!(unsafe { libc::kill(self.child.id() as i32, signal) }, 0);
+        }
         let status = tokio::time::timeout(Duration::from_secs(8), async {
             loop {
                 if let Some(s) = self.child.try_wait().unwrap() {
@@ -122,7 +130,16 @@ async fn fixture_driver_process() {
         v["run"].as_str().unwrap(),
     );
     c.m10 = v["m10"].as_bool().unwrap_or(false);
-    assert!(c.run_id.starts_with("driver-process-fixture-"));
+    if v["schema_version"] == 2 {
+        c.schema_version = 2;
+        c.run_for_seconds = None;
+        c.continuous = Some(serde_json::from_value(v["continuous"].clone()).unwrap());
+        c.instruments = serde_json::from_value(v["instruments"].clone()).unwrap();
+    }
+    assert!(
+        c.run_id.starts_with("driver-process-fixture-")
+            || c.run_id.starts_with("continuous-fixture-")
+    );
     c.validate().unwrap();
     let upstream = Arc::new(Upstream {
         auth: Auth::new(
@@ -305,7 +322,12 @@ async fn m10_calendar_hold_does_not_stop_m1_reconnect() {
     .unwrap();
     fixture.state.disconnect.notify_one();
     child.event("TRANSPORT_LOST").await;
-    let ready = child.ready().await;
+    let ready = loop {
+        let ready = child.ready().await;
+        if ready["connection_generation"] == 2 {
+            break ready;
+        }
+    };
     assert_eq!(ready["connection_generation"], 2);
     let (status, events) = child.finish(libc::SIGTERM).await;
     assert!(

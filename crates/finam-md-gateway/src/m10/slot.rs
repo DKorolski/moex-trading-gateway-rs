@@ -68,6 +68,61 @@ pub(crate) struct Slot {
     pub checked_at: chrono::DateTime<chrono::Utc>,
 }
 impl Slot {
+    /// Synthetic historical fixture only: production never mints old timestamps.
+    #[cfg(test)]
+    pub(crate) fn historical_fixture(
+        plan: &Plan,
+        label: i64,
+        mut raw: ClosedM1SnapshotEvidenceV1,
+    ) -> Self {
+        let checked_at = dt(label + 601001).unwrap();
+        for part in &mut raw.parts {
+            part.requested_at = checked_at;
+            part.received_at = checked_at;
+        }
+        let admitted = AdmittedClosedM1Snapshot::admit_for(
+            plan.instrument,
+            raw.clone(),
+            &request(label).unwrap(),
+            checked_at,
+        )
+        .unwrap();
+        let m1 = admitted
+            .bars()
+            .map(|b| {
+                let mut r = Record::from_bar(
+                    b,
+                    plan.instrument,
+                    Origin::RestRecovery,
+                    checked_at.timestamp_millis(),
+                    checked_at.timestamp_millis(),
+                    0,
+                )
+                .unwrap();
+                r.candidate_at_ms = checked_at.timestamp_millis();
+                r
+            })
+            .collect();
+        let mut s = Self {
+            schema: "finam.md.m10-slot.v2".into(),
+            instrument: plan.instrument,
+            day_start_ms: plan.day_start_ms,
+            plan_sha256: plan.fingerprint().unwrap(),
+            open_ms: label,
+            close_ms: label + 600000,
+            bar: None,
+            minute_bitmap: 0,
+            m1,
+            proof: Proof::Rest(raw),
+            checked_at_ms: checked_at.timestamp_millis(),
+            checked_at,
+        };
+        let (bar, bitmap) = s.aggregate().unwrap();
+        s.bar = bar;
+        s.minute_bitmap = bitmap;
+        s.validate(plan).unwrap();
+        s
+    }
     /// Only an admitted, not-yet-published candidate can be retried for missing
     /// labels. Invalid known records are still fatal, never reclassified.
     pub fn compare_candidate_known(&self, known: &[Record]) -> Result<usize> {

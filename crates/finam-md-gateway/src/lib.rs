@@ -1,6 +1,7 @@
 //! Independent MD-only M1/M10 source. No model, paper runtime, orders or deployment.
 pub mod auth;
 pub mod config;
+pub mod continuous;
 pub mod journal;
 pub mod m10;
 pub mod protocol;
@@ -8,7 +9,7 @@ pub mod publication;
 mod recovery;
 pub mod service;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Error {
     Config,
@@ -33,6 +34,9 @@ pub enum Error {
     LogWrite,
     Stopped,
     Calendar,
+    CalendarVeto,
+    LifecycleHold,
+    Capacity,
     InventoryChanged,
     ProjectionChanged,
     /// Unpublished candidate inputs diverged; never used for retained corruption.

@@ -3,7 +3,7 @@ pub(crate) mod calendar;
 mod slot;
 pub(crate) mod store;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use crate::{
     config::Config,
@@ -110,6 +110,9 @@ pub(crate) async fn run(
             let cal = calendar.as_ref().ok_or(Error::Calendar)?;
             let now = chrono::Utc::now().timestamp_millis();
             cal.fresh(now)?;
+            if let Some(r) = j.runtime() {
+                r.schedule(i, cal.phase(now))?;
+            }
             let last = store.session().await?;
             let plan = match last {
                 Some(Session::Plan(p)) => {
@@ -144,6 +147,11 @@ pub(crate) async fn run(
                     };
                     let Some(day) = candidate else { return Ok(()) };
                     let p = cal.plan(day)?.ok_or(Error::Calendar)?;
+                    for label in &p.labels {
+                        if !j.permits(600, *label, *label + 600000)? {
+                            return Err(Error::CalendarVeto);
+                        }
+                    }
                     store.append_session(&Session::Plan(p.clone())).await?;
                     j.emit(
                         Event::SessionStarted,
@@ -159,6 +167,9 @@ pub(crate) async fn run(
                 }
             };
             let next = store.next_index(&plan).await?;
+            if let Some(r) = j.runtime() {
+                r.frontier(i, &plan, next)?;
+            }
             pending.advance(&plan, next)?;
             if next == plan.labels.len() {
                 if now < plan.close_ms() + 1000 {
@@ -194,6 +205,9 @@ pub(crate) async fn run(
             let label = plan.labels[next];
             if now < label + 601000 {
                 return Ok(());
+            }
+            if !j.permits(600, label, label + 600000)? {
+                return Err(Error::CalendarVeto);
             }
             let (candidate, current, revised) =
                 prepare_candidate(&upstream, store, &plan, label, &coverage, &j, &mut pending)

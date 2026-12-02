@@ -6,6 +6,7 @@ use broker_finam::{
     AccessToken, TokenDetailsResponse,
 };
 use serde_json::{json, Value};
+mod continuous;
 mod process;
 mod resilience;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -361,6 +362,18 @@ async fn http_peer(mut socket: TcpStream, state: Arc<State>) {
             if state.http_mode.load(Ordering::SeqCst) == 7 {
                 rows.clear();
             }
+            if u.path().split('/').nth(3) == Some("RIZ6@RTSX") {
+                for row in &mut rows {
+                    for (key, value) in [
+                        ("open", "2000"),
+                        ("high", "2020"),
+                        ("low", "1990"),
+                        ("close", "2010"),
+                    ] {
+                        row[key]["value"] = value.into();
+                    }
+                }
+            }
             if state.http_mode.load(Ordering::SeqCst) == 3 {
                 json!({"symbol":"IMOEXF@RTSX"})
             } else {
@@ -554,7 +567,10 @@ async fn ws_peer(socket: TcpStream, state: Arc<State>) {
     assert_eq!(v["action"], "SUBSCRIBE");
     assert_eq!(v["type"], "BARS");
     let symbol = v["data"]["symbol"].as_str().unwrap();
-    assert!(matches!(symbol, "IMOEXF@RTSX" | "USDRUBF@RTSX"));
+    assert!(matches!(
+        symbol,
+        "IMOEXF@RTSX" | "USDRUBF@RTSX" | "RIZ6@RTSX"
+    ));
     assert!(v["token"].as_str().unwrap().starts_with("dummy-access-"));
     let mode = state.ws_mode.load(Ordering::SeqCst);
     if connection == 1 && matches!(mode, 1..=3) || mode == 4 && symbol == "IMOEXF@RTSX" {
@@ -566,8 +582,19 @@ async fn ws_peer(socket: TcpStream, state: Arc<State>) {
         return;
     }
     let label = state.cut - if connection == 1 { 120000 } else { 60000 };
+    let mut candle = bar(label);
+    if symbol == "RIZ6@RTSX" {
+        for (key, value) in [
+            ("open", "2000"),
+            ("high", "2020"),
+            ("low", "1990"),
+            ("close", "2010"),
+        ] {
+            candle[key]["value"] = value.into();
+        }
+    }
     ws.send(Message::Text(json!({"type":"DATA","subscriptionType":"BARS","subscriptionKey":format!("fixture-binding-{connection}"),
-        "payload":{"symbol":symbol,"timeframe":"TIME_FRAME_M1","bars":[bar(label)]}}).to_string())).await.unwrap();
+        "payload":{"symbol":symbol,"timeframe":"TIME_FRAME_M1","bars":[candle]}}).to_string())).await.unwrap();
     loop {
         tokio::select! {
             _=state.disconnect.notified()=>{state.stage.store(1,Ordering::SeqCst);let _=ws.close(None).await;return},
@@ -588,7 +615,8 @@ fn config(url: String, prefix: &str) -> Config {
         secret_file: "/unused-fixture-only".into(),
         redis_url: url,
         instruments: vec![ShadowInstrument::Imoexf],
-        run_for_seconds: 60,
+        run_for_seconds: Some(60),
+        continuous: None,
         bootstrap_minutes: 5,
         m10: false,
     }

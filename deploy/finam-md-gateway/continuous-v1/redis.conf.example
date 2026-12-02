@@ -1,0 +1,16 @@
+# SOURCE TEMPLATE ONLY. Bind/port, ACL and resource limits require exact deployment acceptance.
+bind 127.0.0.1
+protected-mode yes
+port 6396
+databases 16
+dir /var/lib/finam-md-continuous-v1/redis
+appendonly yes
+appendfsync always
+aof-use-rdb-preamble yes
+auto-aof-rewrite-percentage 0
+save ""
+maxmemory-policy noeviction
+# Required before use: maxmemory <measured exact bytes>, aclfile <private exact path>.
+# Runtime rejects maxmemory=0 and mismatched configuration.
+daemonize no
+logfile ""

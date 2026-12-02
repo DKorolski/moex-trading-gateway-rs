@@ -43,13 +43,13 @@ fn plan() -> Plan {
     .unwrap()
     .unwrap()
 }
-fn raw(p: &Plan, label: i64, minutes: &[i64]) -> ClosedM1SnapshotEvidenceV1 {
+pub(crate) fn raw(p: &Plan, label: i64, minutes: &[i64]) -> ClosedM1SnapshotEvidenceV1 {
     let rows = minutes
         .iter()
         .enumerate()
         .map(|(n, m)| {
             json!({"timestamp":text(label+m*60000),
-        "open":{"value":if n==0{"2000"}else{"2005"}},"high":{"value":"2020"},"low":{"value":"1990"},
+        "open":{"value":if n==0{"2000"}else if p.instrument==ShadowInstrument::Riz6{"2010"}else{"2005"}},"high":{"value":"2020"},"low":{"value":"1990"},
         "close":{"value":if n==0{"2000"}else{"2010"}},"volume":{"value":if n==0{"3"}else{"7"}}})
         })
         .collect::<Vec<_>>();

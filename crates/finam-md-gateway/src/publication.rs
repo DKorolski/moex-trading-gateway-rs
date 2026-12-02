@@ -306,6 +306,50 @@ impl Publisher {
     pub async fn checkpoint(&self) -> Result<Option<Record>> {
         self.read("+", "-", true).await
     }
+    /// Exclusive continuous reopen/maintenance only, never the hot M1 path.
+    pub(crate) async fn audit_retained(
+        &self,
+        cap: usize,
+    ) -> Result<(usize, Option<(String, String, String)>)> {
+        let mut cursor = "-".to_owned();
+        let mut count = 0usize;
+        let mut tail = None;
+        loop {
+            let mut c = self.conn.clone();
+            let page: redis::streams::StreamRangeReply = tokio::time::timeout(
+                Duration::from_secs(3),
+                redis::cmd("XRANGE")
+                    .arg(&self.stream)
+                    .arg(&cursor)
+                    .arg("+")
+                    .arg("COUNT")
+                    .arg(16)
+                    .query_async(&mut c),
+            )
+            .await
+            .map_err(|_| Error::RedisUnavailable)?
+            .map_err(|_| Error::CanonicalIntegrity)?;
+            if page.ids.is_empty() {
+                break;
+            }
+            for row in &page.ids {
+                let record = self.decode_row(row)?;
+                count += 1;
+                if count > cap {
+                    return Err(Error::Capacity);
+                }
+                let field = |name: &str| {
+                    redis::from_redis_value::<String>(
+                        row.map.get(name).ok_or(Error::CanonicalIntegrity)?,
+                    )
+                    .map_err(|_| Error::CanonicalIntegrity)
+                };
+                tail = Some((record.id(), field("values_sha256")?, field("payload")?));
+            }
+            cursor = format!("({}", page.ids.last().ok_or(Error::CanonicalIntegrity)?.id);
+        }
+        Ok((count, tail))
+    }
     pub async fn publish(&self, record: &Record) -> Result<Published> {
         self.publish_confirmed(record).await.map(|r| r.outcome)
     }

@@ -1,0 +1,26 @@
+[Unit]
+Description=Dedicated durable Redis for independent FINAM MD v1
+After=network.target
+
+[Service]
+Type=simple
+User=999
+Group=996
+UMask=0077
+ExecStart=/usr/bin/redis-server /etc/finam-md-continuous-v1/redis.conf
+Restart=no
+KillSignal=SIGTERM
+KillMode=control-group
+TimeoutStopSec=60s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/finam-md-continuous-v1/redis
+LogNamespace=finam-md-continuous-v1
+TasksMax=32
+# No PartOf/BindsTo MD: stopping MD must preserve Redis/AOF for resume.
+
+[Install]
+WantedBy=multi-user.target

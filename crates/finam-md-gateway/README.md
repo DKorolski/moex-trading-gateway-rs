@@ -1,5 +1,11 @@
 # FINAM independent MD gateway — M1 and opt-in M10/session
 
+Continuous schema2 (source review slice 02-Dec): see
+[operations envelope](../../deploy/finam-md-gateway/continuous-v1/README_RU.md) and
+[future consumer contract](../../docs/stage-8/finam-md-continuous-consumer-contract-20261202.md).
+Legacy schema1 remains bounded. No operational consumer or deployment is enabled
+by this source change; all existing strict canonical/recovery rules remain.
+
 Separate bounded executable, with no dependency on `finam-signal-shadow`,
 `finam-shadow-models` or strategy-runtime. Uses existing `broker-finam` HTTP,
 Decimal WS mapping, fixed catalog identities and admitted closed-M1 recovery.

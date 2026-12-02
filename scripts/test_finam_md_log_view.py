@@ -2,6 +2,13 @@ import unittest
 from zoneinfo import ZoneInfo
 from finam_md_log_view import render
 class LogView(unittest.TestCase):
+    def test_continuous_instance_and_veto_closed_fields_only(self):
+        v=dict(schema='finam.md.lifecycle.v1',event='PUBLICATION_VETO',instrument='imoexf',at_ms=1795680000000,connection_generation=2,
+            instance_id='a'*64,details=dict(reason='CALENDAR_VETO',raw='PRIVATE'))
+        text=render(v,ZoneInfo('Europe/Moscow'))
+        self.assertIn('instance='+'a'*64,text);self.assertIn('CALENDAR_VETO',text);self.assertNotIn('PRIVATE',text)
+        v['instance_id']='PRIVATE'
+        self.assertNotIn('PRIVATE',render(v,ZoneInfo('Europe/Moscow')))
     def test_new_diagnostics_render_only_closed_vocabulary(self):
         row=dict(schema='finam.md.lifecycle.v1',event='PROTOCOL_REJECTED',instrument='riz6',at_ms=1795680000000,connection_generation=12,details=dict(
             auth_generation=90,protocol=dict(stage='IDENTITY',reason='FOREIGN_BINDING',frame_kind='TEXT',frame_bytes=123,binding_matches=False,retryable=False,raw='PRIVATE_DO_NOT_LOG')))

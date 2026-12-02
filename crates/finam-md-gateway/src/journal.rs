@@ -44,6 +44,7 @@ pub enum Event {
     CandidateDiverged,
     ProtocolRejected,
     ProtocolControl,
+    PublicationVeto,
 }
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -102,6 +103,8 @@ pub struct Journal {
     candidate_diagnostics: AtomicU64,
     protocol_rejections: AtomicU64,
     protocol_controls: AtomicU64,
+    veto_diagnostics: AtomicU64,
+    runtime: Option<std::sync::Arc<crate::continuous::Runtime>>,
     #[cfg(test)]
     lines: std::sync::Mutex<Vec<serde_json::Value>>,
 }
@@ -116,9 +119,28 @@ impl Journal {
             candidate_diagnostics: AtomicU64::new(0),
             protocol_rejections: AtomicU64::new(0),
             protocol_controls: AtomicU64::new(0),
+            veto_diagnostics: AtomicU64::new(0),
+            runtime: None,
             #[cfg(test)]
             lines: std::sync::Mutex::new(Vec::new()),
         }
+    }
+    pub(crate) fn continuous(
+        run: String,
+        instrument: ShadowInstrument,
+        runtime: std::sync::Arc<crate::continuous::Runtime>,
+    ) -> Self {
+        let mut j = Self::new(run, instrument);
+        j.runtime = Some(runtime);
+        j
+    }
+    pub(crate) fn runtime(&self) -> Option<&std::sync::Arc<crate::continuous::Runtime>> {
+        self.runtime.as_ref()
+    }
+    pub(crate) fn permits(&self, tf: u32, from: i64, to: i64) -> Result<bool> {
+        self.runtime
+            .as_ref()
+            .map_or(Ok(true), |r| r.permits(self.instrument, tf, from, to))
     }
     pub fn line(&self, event: Event, generation: u64, details: Details) -> Result<Vec<u8>> {
         let seq = self
@@ -126,13 +148,16 @@ impl Journal {
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |s| s.checked_add(1))
             .map_err(|_| Error::LogWrite)?
             + 1;
-        let mut b=serde_json::to_vec(&serde_json::json!({"schema":"finam.md.lifecycle.v1","run_id":self.run,"instrument":self.instrument,"pid":self.pid,"sequence":seq,
+        let mut b=serde_json::to_vec(&serde_json::json!({"schema":"finam.md.lifecycle.v1","run_id":self.run,"instance_id":self.runtime.as_ref().map(|r|r.instance()),"instrument":self.instrument,"pid":self.pid,"sequence":seq,
     "at_ms":chrono::Utc::now().timestamp_millis(),"elapsed_ms":self.start.elapsed().as_millis(),"connection_generation":generation,"event":event,"details":details,
     "timeframe_seconds":details.timeframe_seconds.unwrap_or(60),"models_attached":false,"orders":false})).map_err(|_|Error::LogWrite)?;
         b.push(b'\n');
         Ok(b)
     }
     pub fn emit(&self, event: Event, generation: u64, details: Details) -> Result<()> {
+        if let Some(r) = &self.runtime {
+            r.record(self.instrument, event, generation, &details)?;
+        }
         let mut out = std::io::stdout().lock();
         let b = self.line(event, generation, details)?;
         out.write_all(&b)
@@ -153,6 +178,8 @@ impl Journal {
             &self.candidate_diagnostics
         } else if event == Event::ProtocolControl {
             &self.protocol_controls
+        } else if event == Event::PublicationVeto {
+            &self.veto_diagnostics
         } else {
             &self.protocol_rejections
         };
@@ -163,6 +190,8 @@ impl Journal {
             .is_ok()
         {
             self.emit(event, generation, details)?;
+        } else if let Some(r) = &self.runtime {
+            r.record(self.instrument, event, generation, &details)?;
         }
         Ok(())
     }

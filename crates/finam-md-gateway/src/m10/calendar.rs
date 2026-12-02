@@ -169,6 +169,19 @@ impl Calendar {
                 .iter()
                 .any(|&(a, b, kind)| kind != 0 && a < close && b > open)
     }
+    pub(crate) fn phase(&self, now: i64) -> &'static str {
+        match self
+            .windows
+            .iter()
+            .find(|(a, b, _)| *a <= now && now < *b)
+            .map(|w| w.2)
+        {
+            Some(0) => "quiet",
+            Some(1) => "trading",
+            Some(2) => "auction",
+            _ => "unknown",
+        }
+    }
     pub fn plan(&self, day: i64) -> Result<Option<Plan>> {
         Ok(self.days.get(&day).map(|labels| Plan {
             schema: "finam.md.session-plan.v1".into(),
