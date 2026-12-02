@@ -1,5 +1,9 @@
 # MD continuous lifecycle — aggregate source review map
 
+Историческая карта R0 (`8a0c4982`), не текущий SOURCE ACCEPT. Четыре P1 и focused
+R1 исправления: [R1 source map](finam-md-continuous-focused-r1-20261202.md).
+В R1 canonical Lua сохранён, Rust call-site `commit.rs` обёрнут fence.
+
 02.12.2026. Один source-срез после PLAN ACCEPT, две внутренние части, общий review.
 База0254ba61fa02625a28746b39bae70ae46aa14890; result01Dec остаётся принятым,
 старый overnight HOLD/RI ROOT_CAUSE_UNPROVEN неизменны. Source review ещё требуется.

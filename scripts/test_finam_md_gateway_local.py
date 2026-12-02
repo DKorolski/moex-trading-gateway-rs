@@ -51,10 +51,37 @@ GATES = [
     "continuous_aof_sigkill_restart_exact_resume_and_unexpected_empty_hold",
     "continuous_capacity_7_days_m1_32_days_m10_three_instruments_and_aof_rewrite",
 ]
+FOCUSED_R1_GATES = [
+    'r1_cancelled_read_barrier_after_redis_set_is_resolved_without_false_integrity_hold',
+    'r1_committed_guarded_append_without_caller_readback_resolves_exactly_once',
+    'r1_stopped_maintenance_rewrite_export_reject_identity_loss_without_mutation',
+    'r1_cancelled_delayed_mutation_is_invalidated_before_orderly_stop',
+    'r1_policy_acceptance_serializes_with_inflight_commit_and_preserves_old_windows',
+    'r1_m10_delayed_production_rest_veto_or_expiry_cannot_commit',
+    'r1_policy_expiry_at_redis_linearization_blocks_previously_admitted_m1',
+    'r1_fenced_calendar_admission_covers_m1_plan_and_eod',
+    'r1_disconnect_during_pending_resource_probe_closes_actual_ws_without_waiting_info',
+    'r1_actual_gateway_alive_redis_replaced_healthy_info_no_rebootstrap_and_global_hold',
+    'r1_live_identity_and_known_witness_loss_block_all_mutations_and_stop_checkpoint',
+    'r1_identity_change_after_precheck_is_rejected_by_actual_atomic_append',
+    'r1_same_runtime_connection_manager_rebind_recovers_exact_aof_but_never_empty_or_foreign',
+    'r1_transient_hold_fsync_failure_stays_unclean_after_successful_join_and_stop',
+    'r1_real_join_error_during_stop_drain_never_becomes_orderly',
+    'r1_retention_m1_only_context_without_eod_remains_hot_even_with_later_valid_plan',
+    'm10_atomic_inventory_cas_prevents_contradictory_commit',
+    'm10_reopen_checks_interior_and_checkpoint_before_extension',
+    'm10_script_write_failure_never_exposes_uncheckpointed_slot',
+    'persistent_missing_known_exhausts_original_600_second_budget',
+    'stop_interrupts_both_candidate_rest_and_retry_sleep',
+    'allowed_session_close_rebinds_but_unknown_error_and_binary_hold',
+    'real_redis_committed_append_reply_loss_is_exactly_once',
+    *[g for g in GATES if g.startswith('continuous_') and 'capacity_' not in g],
+]
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--output", type=Path, required=True, help="New evidence directory, never overwritten")
     ap.add_argument("--accepted-snapshot", type=Path, help="Original public R1 snapshot for strict Rust format compatibility replay")
+    ap.add_argument('--continuous-r1',action='store_true',help='Focused continuous correction gates; no repeated capacity/bounded campaigns')
     args = ap.parse_args()
     server = shutil.which("redis-server")
     if not server:
@@ -72,6 +99,7 @@ def main():
     paths.extend(ROOT / p for p in ("crates/finam-md-gateway/README.md", "scripts/test_finam_md_log_view.py",
         "docs/stage-8/finam-md-continuous-lifecycle-plan-20261202.md",
         "docs/stage-8/finam-md-continuous-source-20261202.md",
+        "docs/stage-8/finam-md-continuous-focused-r1-20261202.md",
         "docs/stage-8/finam-md-continuous-consumer-contract-20261202.md"))
     paths=[p for p in paths if p.is_file() and '__pycache__' not in p.parts]
     def pins():
@@ -121,7 +149,7 @@ def main():
             else:
                 raise RuntimeError("disposable Redis readiness timeout")
             env = dict(os.environ, FINAM_MD_TEST_REDIS_URL=f"redis://127.0.0.1:{port}/15")
-            gates=list(GATES)
+            gates=list(FOCUSED_R1_GATES if args.continuous_r1 else GATES)
             if args.accepted_snapshot:
                 env["FINAM_MD_ACCEPTED_SNAPSHOT"]=str(args.accepted_snapshot.resolve())
                 gates.append("original_overnight_snapshot_still_passes_strict_rust_validation")
@@ -171,6 +199,9 @@ def main():
     if before != pins():
         raise RuntimeError("source changed during qualification")
     put("SUMMARY.json", json.dumps({"status": "PASS_LOCAL_MD_M1_M10_NOT_OPERATIONAL_ACCEPTANCE",
+        "verification_scope":"FOCUSED_CONTINUOUS_R1" if args.continuous_r1 else "FULL_LOCAL_GATES",
+        "new_r1_parent_gates":sum(g.startswith('r1_') for g in gates),
+        "capacity_campaign_repeated":not args.continuous_r1,
         "normal_tests": int(re.search(rb"test result: ok\. (\d+) passed;", normal.stdout).group(1)),
         "explicit_integration_gates": gates, "fixture_helpers_not_counted": True,
         "original_snapshot_strict_rust_replayed": bool(args.accepted_snapshot),

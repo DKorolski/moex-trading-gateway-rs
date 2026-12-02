@@ -4,6 +4,12 @@
 шаблоны для следующего exact Linux release/deployment-пакета. Сейчас ничего не
 устанавливается, systemctl/FINAM/VPS не вызываются.
 
+Focused R1 overrides: `docs/stage-8/finam-md-continuous-focused-r1-20261202.md`.
+Continuous write/rebind/STOP защищены identity/known-tail/epoch fence. Live policy
+file replace — proposal до effective revision/hash receipt; acceptance сериализуется
+с mutation, expiry проверяется в Lua. M1 retirement требует positive EOD каждого
+дня и sealed EOD+Slot archive v2. Unqualified R0 metadata/archive v1 не мигрируются.
+
 ## Идентичность и запуск
 
 Schema2 требует `continuous.mode=continuous`, `m10=true`, DB15 и отсутствие
@@ -40,9 +46,10 @@ State и Redis dir должны находиться на одной filesystem 
 Сам dir в публичную resource telemetry не включается. Раздельные storage mounts
 не поддерживаются этим минимальным deployment-контрактом.
 Writer ACL ограничить `~finam_md_v1:continuous-v1:*`, SELECT15 в config; нужны
-connect/SELECT/PING, INFO, CONFIG|GET, GET/SET, XRANGE/XREVRANGE/XADD, EVAL/EVALSHA,
-SCRIPT|LOAD для существующего CAS. Горячему writer не давать XTRIM/XDEL/DEL,
-FLUSH*, CONFIG|SET, ACL. Maintenance отдельный приватный URL/user того же instance
+connect/SELECT/PING, INFO, CONFIG|GET, TYPE/TIME, GET/SET, XRANGE/XREVRANGE/XADD, EVAL/EVALSHA,
+SCRIPT|LOAD для существующего CAS; MULTI/EXEC для fixed STOP tail readback. Exact
+Redis7 ACL проверяются positive/negative native tests, не broad +@all. Горячему
+writer не давать XTRIM/XDEL/DEL, FLUSH*, CONFIG|SET, ACL. Maintenance отдельный приватный URL/user того же instance
 и binding: нужные read/script/SET плюс XTRIM; rewrite отдельно BGREWRITEAOF.
 Не давать FINAM credential maintenance-процессу. Redis ACL не является DB-specific:
 изоляцию обеспечивает dedicated instance + key patterns + проверка DB15, не DB0.

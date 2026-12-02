@@ -7,6 +7,7 @@ use broker_finam::{
 };
 use serde_json::{json, Value};
 mod continuous;
+mod continuous_r1;
 mod process;
 mod resilience;
 use std::sync::atomic::{AtomicUsize, Ordering};

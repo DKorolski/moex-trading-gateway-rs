@@ -13,7 +13,7 @@ pub(super) fn blocked(d: &Disk) -> Result<bool> {
     }
     Ok(r["phase"] != "terminal")
 }
-fn stopped(d: &Disk) -> Result<()> {
+fn stopped(d: &Disk) -> Result<Attempt> {
     if maintenance::blocked(d)? || operator_pending(d)? {
         return Err(Error::LifecycleHold);
     }
@@ -21,12 +21,12 @@ fn stopped(d: &Disk) -> Result<()> {
     if !a.orderly || a.phase != "terminal" {
         return Err(Error::LifecycleHold);
     }
-    Ok(())
+    Ok(a)
 }
 pub async fn rewrite(c: &Config) -> Result<serde_json::Value> {
     let d = Disk::lock(c, false)?;
-    stopped(&d)?;
-    data::check_descriptor_for(c, &d, false).await?;
+    let a = stopped(&d)?;
+    data::check_stopped_identity(c, &d, &a).await?;
     let audit = data::audit_for(c, false).await?;
     let cap = &c.continuous.as_ref().ok_or(Error::Config)?.capacity;
     let current = audit
@@ -99,11 +99,11 @@ pub async fn export_day(c: &Config, date: &str) -> Result<serde_json::Value> {
         return Err(Error::Config);
     }
     let d = Disk::lock(c, false)?;
-    stopped(&d)?;
+    let a = stopped(&d)?;
     if blocked(&d)? {
         return Err(Error::LifecycleHold);
     }
-    data::check_descriptor_for(c, &d, false).await?;
+    data::check_stopped_identity(c, &d, &a).await?;
     data::audit_for(c, false).await?;
     let k = c.continuous.as_ref().ok_or(Error::Config)?;
     let mut conn = data::connection(c).await?;

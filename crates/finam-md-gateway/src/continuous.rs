@@ -1,9 +1,12 @@
 //! Explicit continuous lifecycle. No automatic restart, consumer or deployment.
 mod data;
 mod disk;
+pub(crate) mod fence;
 mod maintenance;
 mod operations;
 pub use operations::{export_day, rewrite};
+#[cfg(test)]
+pub(crate) mod focused;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
@@ -45,6 +48,8 @@ struct Attempt {
     points: BTreeMap<String, data::Point>,
     holds_hash: String,
     reason: Option<Error>,
+    #[serde(default)]
+    epoch: Option<String>,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +60,8 @@ struct Line {
     auth_expires_at_ms: Option<i64>,
     last_ws_open_ms: Option<i64>,
     last_ws_received_at_ms: Option<i64>,
+    #[serde(default)]
+    last_ws_generation: Option<u64>,
     last_confirmed_at_ms: Option<i64>,
     last_open_ms: Option<i64>,
     plan_day_ms: Option<i64>,
@@ -96,6 +103,17 @@ pub(crate) struct Runtime {
     floors: BTreeMap<String, data::Floors>,
     policy_lock: Mutex<()>,
     failed: AtomicBool,
+    unsafe_exit: AtomicBool,
+    broken_identity: AtomicBool,
+    write_state: tokio::sync::Mutex<fence::State>,
+    #[cfg(test)]
+    pub(crate) before_write: fence::TestBarrier,
+    #[cfg(test)]
+    pub(crate) after_write: fence::TestBarrier,
+    #[cfg(test)]
+    pub(crate) after_read_barrier: fence::TestBarrier,
+    #[cfg(test)]
+    pub(crate) before_resource_read: fence::TestBarrier,
 }
 fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -109,7 +127,10 @@ fn hash<T: Serialize>(v: &T) -> Result<String> {
     ))
 }
 fn security(e: Error) -> bool {
-    matches!(e, Error::AuthBinding | Error::AuthLifetime | Error::Clock)
+    matches!(
+        e,
+        Error::AuthBinding | Error::AuthLifetime | Error::Clock | Error::LifecycleHold
+    )
 }
 fn os_start(pid: u32) -> Option<String> {
     let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -161,6 +182,7 @@ impl Runtime {
             return Err(Error::LifecycleHold);
         }
         let mut prior = BTreeMap::new();
+        let mut prior_epoch = Some(format!("{}:init", descriptor.nonce));
         if disk.exists("attempt.json")? {
             let a: Attempt = disk.read("attempt.json")?;
             if a.schema != "finam.md.continuous-attempt.v1"
@@ -171,6 +193,7 @@ impl Runtime {
                 return Err(Error::LifecycleHold);
             }
             prior = a.points;
+            prior_epoch = a.epoch;
         }
         let had_attempt = disk.exists("attempt.json")?;
         // Durable OPENING precedes the first Redis/network await. A killed
@@ -185,6 +208,7 @@ impl Runtime {
                 points: prior.clone(),
                 holds_hash: hash(&holds)?,
                 reason: None,
+                epoch: prior_epoch.clone(),
             },
             true,
         )?;
@@ -193,6 +217,7 @@ impl Runtime {
         let started = data::get(&mut conn, &format!("{}:started", c.prefix())).await?;
         if started.as_ref().is_some_and(|v| v != &descriptor.nonce)
             || (!had_attempt && started.is_some())
+            || (had_attempt && started.as_deref() != Some(descriptor.nonce.as_str()))
         {
             return Err(Error::LifecycleHold);
         }
@@ -205,6 +230,34 @@ impl Runtime {
             return Err(Error::LifecycleHold);
         }
         data::validate_prior(c, &prior).await?;
+        let epoch = data::get(&mut conn, &format!("{}:write-epoch", c.prefix())).await?;
+        if epoch.is_none() || epoch != prior_epoch {
+            return Err(Error::LifecycleHold);
+        }
+        let archive = data::get(&mut conn, &format!("{}:retention-archive", c.prefix())).await?;
+        let expected_archive = if disk.exists("maintenance.json")? {
+            let m: serde_json::Value = disk.read("maintenance.json")?;
+            Some(
+                m["archive_hash"]
+                    .as_str()
+                    .ok_or(Error::LifecycleHold)?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        if archive != expected_archive {
+            return Err(Error::LifecycleHold);
+        }
+        let mut frontiers = BTreeMap::new();
+        for i in &c.instruments {
+            let key = format!(
+                "{}:{}:m10-frontier",
+                c.prefix(),
+                i.symbol().to_ascii_lowercase()
+            );
+            frontiers.insert(key.clone(), data::get(&mut conn, &key).await?);
+        }
         let checked = data::audit(c).await?;
         let floors = data::floors(c, &mut conn).await?;
         let mut lines = BTreeMap::new();
@@ -245,6 +298,15 @@ impl Runtime {
             orders: false,
         };
         let had_holds = !holds.is_empty();
+        let write_state = fence::State::new(
+            c,
+            &descriptor,
+            &checked.points,
+            epoch.ok_or(Error::LifecycleHold)?,
+            raw_floor,
+            archive,
+            frontiers,
+        )?;
         let runtime = Arc::new(Self {
             disk,
             config: c.clone(),
@@ -256,6 +318,17 @@ impl Runtime {
             floors,
             policy_lock: Mutex::new(()),
             failed: AtomicBool::new(had_holds),
+            unsafe_exit: AtomicBool::new(false),
+            broken_identity: AtomicBool::new(false),
+            write_state: tokio::sync::Mutex::new(write_state),
+            #[cfg(test)]
+            before_write: fence::TestBarrier::default(),
+            #[cfg(test)]
+            after_write: fence::TestBarrier::default(),
+            #[cfg(test)]
+            after_read_barrier: fence::TestBarrier::default(),
+            #[cfg(test)]
+            before_resource_read: fence::TestBarrier::default(),
         });
         runtime.disk.write(
             "attempt.json",
@@ -267,6 +340,7 @@ impl Runtime {
                 points: runtime.points.clone(),
                 holds_hash: hash(&*runtime.holds.lock().map_err(|_| Error::LifecycleHold)?)?,
                 reason: None,
+                epoch: prior_epoch,
             },
             true,
         )?;
@@ -289,6 +363,7 @@ impl Runtime {
         {
             return Err(Error::LifecycleHold);
         }
+        runtime.validate_live().await?;
         runtime.snapshot()?;
         Ok(runtime)
     }
@@ -314,7 +389,16 @@ impl Runtime {
         )
     }
     fn latch_named(&self, name: String, reason: Error) -> Result<()> {
-        let mut holds = self.holds.lock().map_err(|_| Error::LifecycleHold)?;
+        // Sticky if any terminal failure cannot be persisted, even transiently.
+        self.failed.store(true, Ordering::SeqCst);
+        let mut holds = match self.holds.lock() {
+            Ok(h) => h,
+            Err(_) => {
+                self.mark_unclean();
+                return Err(Error::LifecycleHold);
+            }
+        };
+        let already_unsafe = self.unsafe_exit.swap(true, Ordering::SeqCst);
         let mut next = holds.clone();
         next.insert(
             name,
@@ -326,8 +410,13 @@ impl Runtime {
         );
         self.disk.write("holds.json", &next, true)?;
         *holds = next;
-        self.failed.store(true, Ordering::SeqCst);
+        if !already_unsafe {
+            self.unsafe_exit.store(false, Ordering::SeqCst);
+        }
         Ok(())
+    }
+    pub(crate) fn mark_unclean(&self) {
+        self.unsafe_exit.store(true, Ordering::SeqCst);
     }
     pub(crate) fn record(
         &self,
@@ -397,6 +486,7 @@ impl Runtime {
         let line = s.lines.get_mut(&key(i, 60)).ok_or(Error::LifecycleHold)?;
         line.last_ws_open_ms = Some(open);
         line.last_ws_received_at_ms = Some(received);
+        line.last_ws_generation = Some(line.generation);
         Ok(())
     }
     pub(crate) fn schedule(&self, i: ShadowInstrument, phase: &str) -> Result<()> {
@@ -422,6 +512,12 @@ impl Runtime {
         Ok(())
     }
     fn policy(&self) -> Result<veto::Policy> {
+        let _guard = self.policy_lock.lock().map_err(|_| Error::Calendar)?;
+        let p = veto::Policy::load(&self.config, now())?;
+        check_policy(&self.disk, &p)?;
+        Ok(p)
+    }
+    fn accept_live_policy(&self) -> Result<veto::Policy> {
         let _guard = self.policy_lock.lock().map_err(|_| Error::Calendar)?;
         let p = veto::Policy::load(&self.config, now())?;
         accept_policy(&self.disk, &p)?;
@@ -467,15 +563,6 @@ impl Runtime {
         loop {
             tokio::select! {biased;_=crate::service::wait_stop(&mut rx)=>return Ok(()),_=interval.tick()=>{}}
             let checked = async {
-                let p = self.policy()?;
-                if p.disconnect(now()) {
-                    self.status
-                        .lock()
-                        .map_err(|_| Error::LifecycleHold)?
-                        .exchange_disconnect = true;
-                    let _ = stop.send(true);
-                    return Ok(());
-                }
                 if self.disk.free_bytes()?
                     < self
                         .config
@@ -494,6 +581,16 @@ impl Runtime {
                     next_resource_probe =
                         tokio::time::Instant::now() + std::time::Duration::from_secs(30);
                     let probe = async {
+                        self.validate_live().await?;
+                        #[cfg(test)]
+                        if self
+                            .before_resource_read
+                            .active
+                            .swap(false, Ordering::SeqCst)
+                        {
+                            self.before_resource_read.entered.notify_one();
+                            self.before_resource_read.release.notified().await;
+                        }
                         let mut conn = data::connection(&self.config).await?;
                         data::info(&self.config, &mut conn).await
                     };
@@ -531,13 +628,24 @@ impl Runtime {
     }
     pub(crate) async fn finish(&self, orderly: bool, failed: bool) -> Result<()> {
         let failed = failed || self.failed.load(Ordering::SeqCst);
-        if !orderly {
+        if failed && !self.has_holds() {
+            self.mark_unclean();
+        }
+        if !orderly || self.unsafe_exit.load(Ordering::SeqCst) {
+            {
+                let mut s = self.status.lock().map_err(|_| Error::LifecycleHold)?;
+                s.process = "FAILED".into();
+                s.reason = Some(Error::LifecycleHold);
+            }
             self.snapshot()?;
             return Err(Error::Stopped);
         }
         // Bounded post-join tail readback; full retained validation runs at reopen.
         // Failed readback leaves RUNNING, not a falsely clean completion.
-        let points = data::capture_points(&self.config).await?;
+        let (points, epoch) =
+            tokio::time::timeout(std::time::Duration::from_secs(3), self.terminal_witness())
+                .await
+                .map_err(|_| Error::RedisUnavailable)??;
         let holds = self.holds.lock().map_err(|_| Error::LifecycleHold)?.clone();
         self.disk.write(
             "attempt.json",
@@ -549,6 +657,7 @@ impl Runtime {
                 points,
                 holds_hash: hash(&holds)?,
                 reason: failed.then_some(Error::LifecycleHold),
+                epoch: Some(epoch),
             },
             true,
         )?;
@@ -558,9 +667,47 @@ impl Runtime {
             .process = if failed { "FAILED" } else { "STOPPED" }.into();
         self.snapshot()
     }
+    pub(crate) async fn calendar_watch(
+        self: Arc<Self>,
+        stop: watch::Sender<bool>,
+        mut rx: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        loop {
+            tokio::select! {biased;_=crate::service::wait_stop(&mut rx)=>return Ok(()),_=tick.tick()=>{}}
+            let checked = (|| {
+                let proposed = self.policy()?;
+                // Emergency close never waits on Redis INFO or a blocked commit.
+                if proposed.disconnect(now()) {
+                    self.status
+                        .lock()
+                        .map_err(|_| Error::LifecycleHold)?
+                        .exchange_disconnect = true;
+                    let _ = stop.send(true);
+                }
+                // Effective updates serialize with admission, but the watcher
+                // never blocks its next emergency/expiry check on Redis work.
+                if let Ok(_admission) = self.write_state.try_lock() {
+                    self.accept_live_policy()?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = checked {
+                let saved = self.latch_named("global".into(), e);
+                let _ = stop.send(true);
+                return saved.and(Err(e));
+            }
+        }
+    }
 }
 fn accept_policy(disk: &disk::Disk, p: &veto::Policy) -> Result<()> {
+    check_policy(disk, p)?;
     let next = (p.revision, hash(p)?);
+    if !disk.exists("calendar-history.json")?
+        || hash(&disk.read::<veto::Policy>("calendar-history.json")?)? != next.1
+    {
+        disk.write("calendar-history.json", p, true)?;
+    }
     if disk.exists("calendar-revision.json")? {
         let prior: (u64, String) = disk.read("calendar-revision.json")?;
         if next.0 < prior.0 || (next.0 == prior.0 && next.1 != prior.1) {
@@ -572,13 +719,35 @@ fn accept_policy(disk: &disk::Disk, p: &veto::Policy) -> Result<()> {
     }
     disk.write("calendar-revision.json", &next, true)
 }
+fn check_policy(disk: &disk::Disk, p: &veto::Policy) -> Result<()> {
+    if disk.exists("calendar-revision.json")? {
+        let old: (u64, String) = disk.read("calendar-revision.json")?;
+        if p.revision < old.0 || p.revision == old.0 && hash(p)? != old.1 {
+            return Err(Error::Calendar);
+        }
+    }
+    // New proposals cannot erase earlier official veto/disconnect windows. No
+    // automatic aging-out of cancelled sessions at a policy roll-forward.
+    if disk.exists("calendar-history.json")? {
+        let old: veto::Policy = disk.read("calendar-history.json")?;
+        if old.windows.iter().any(|w| {
+            !p.windows
+                .iter()
+                .any(|n| n.from_ms <= w.from_ms && n.to_ms >= w.to_ms && n.action == w.action)
+        }) {
+            return Err(Error::Calendar);
+        }
+    }
+    Ok(())
+}
 pub(crate) fn cancel_open(c: &Config, instance: &str) -> Result<()> {
     let disk = disk::Disk::lock(c, false)?;
     if disk.exists("attempt.json")? {
         let mut a: Attempt = disk.read("attempt.json")?;
         if a.instance == instance && (a.phase == "opening" || a.phase == "running") {
-            a.phase = "terminal".into();
-            a.orderly = true;
+            // Cancellation during startup may have an unresolved Redis epoch.
+            a.phase = "opening".into();
+            a.orderly = false;
             a.reason = Some(Error::Stopped);
             disk.write("attempt.json", &a, true)?;
         }
@@ -609,12 +778,7 @@ pub fn inspect(c: &Config) -> Result<serde_json::Value> {
     let mut alive = false;
     let mut fresh = false;
     let policy = veto::Policy::load(c, now()).and_then(|p| {
-        if disk.exists("calendar-revision.json")? {
-            let prior: (u64, String) = disk.read("calendar-revision.json")?;
-            if p.revision < prior.0 || p.revision == prior.0 && hash(&p)? != prior.1 {
-                return Err(Error::Calendar);
-            }
-        }
+        check_policy(&disk, &p)?;
         Ok(p)
     });
     let vetoed = policy
@@ -656,15 +820,44 @@ pub fn inspect(c: &Config) -> Result<serde_json::Value> {
                 s.started_at_ms <= open && open + 60000 <= now() && now() - open - 60000 <= 180000
             });
             value["lines"][name]["transport_ready"] = ready.into();
-            value["lines"][name]["fresh_ws_data"] = (healthy && data_fresh).into();
-            value["lines"][name]["canonical_accounting_current"] = (healthy
+            value["lines"][name]["recent_ws_data"] = data_fresh.into();
+            value["lines"][name]["fresh_ws_data"] =
+                (ready && data_fresh && line.last_ws_generation == Some(line.generation)).into();
+            let lane = name.split_once(':').map(|(lane, _)| lane).unwrap_or("");
+            let schedule_known = s.schedule.get(lane).is_some_and(|(phase, at)| {
+                ["trading", "quiet", "auction"].contains(&phase.as_str())
+                    && now() >= *at
+                    && now() - *at <= 900000
+            });
+            let plan_current = line.plan_day_ms == crate::m10::calendar::day_start(now()).ok();
+            let accounting = healthy
+                && schedule_known
+                && plan_current
                 && line.accounted_slots.is_some()
                 && line.next_due_at_ms.map_or(true, |at| at > now())
-                && line.phase != "HOLD")
+                && line.phase != "HOLD";
+            value["lines"][name]["canonical_accounting_current"] = accounting.into();
+            value["lines"][name]["accounting_status"] =
+                if !healthy || !schedule_known || !plan_current {
+                    "UNKNOWN"
+                } else if accounting {
+                    "CURRENT"
+                } else {
+                    "DUE"
+                }
                 .into();
         }
     }
     value["process_alive"] = alive.into();
+    if disk.exists("calendar-revision.json")? {
+        let accepted: (u64, String) = disk.read("calendar-revision.json")?;
+        value["effective_calendar_revision"] = accepted.0.into();
+        value["effective_calendar_sha256"] = accepted.1.clone().into();
+        value["calendar_proposal_effective"] = policy
+            .as_ref()
+            .is_ok_and(|p| p.revision == accepted.0 && hash(p).is_ok_and(|h| h == accepted.1))
+            .into();
+    }
     if !cfg!(target_os = "linux") {
         value["process_alive"] = serde_json::Value::Null;
     }
@@ -733,6 +926,31 @@ pub async fn acknowledge(c: &Config) -> Result<()> {
     let prior: Attempt = disk.read("attempt.json")?;
     data::validate_prior(c, &prior.points).await?;
     let checked = data::audit(c).await?;
+    let mut conn = data::connection(c).await?;
+    let epoch = data::get(&mut conn, &format!("{}:write-epoch", c.prefix()))
+        .await?
+        .ok_or(Error::LifecycleHold)?;
+    let descriptor = data::read_descriptor(c, &disk)?;
+    if !epoch.starts_with(&format!("{}:", descriptor.nonce)) {
+        return Err(Error::LifecycleHold);
+    }
+    let started_key = format!("{}:started", c.prefix());
+    let started = data::get(&mut conn, &started_key).await?;
+    if started.is_none()
+        && epoch == format!("{}:init", descriptor.nonce)
+        && checked.counts.values().all(|counts| *counts == [0, 0, 0])
+    {
+        let _: Option<String> = redis::cmd("SET")
+            .arg(&started_key)
+            .arg(&descriptor.nonce)
+            .arg("NX")
+            .query_async(&mut conn)
+            .await
+            .map_err(|_| Error::RedisUnavailable)?;
+    }
+    if data::get(&mut conn, &started_key).await?.as_deref() != Some(descriptor.nonce.as_str()) {
+        return Err(Error::LifecycleHold);
+    }
     let clear: Vec<String> = serde_json::from_value(approval["clear_holds"].clone())
         .map_err(|_| Error::LifecycleHold)?;
     if clear.len() > 7 || clear.iter().any(|k| !holds.contains_key(k)) {
@@ -758,6 +976,7 @@ pub async fn acknowledge(c: &Config) -> Result<()> {
             points: checked.points,
             holds_hash: hash(&holds)?,
             reason: None,
+            epoch: Some(epoch),
         },
         true,
     )?;

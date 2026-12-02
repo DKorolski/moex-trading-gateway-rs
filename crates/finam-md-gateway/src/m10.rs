@@ -78,6 +78,9 @@ pub(crate) async fn run(
     coverage: watch::Receiver<Option<Coverage>>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
+    if c.continuous.is_some() != j.runtime().is_some() {
+        return Err(Error::Config);
+    }
     let recovery = crate::recovery::Recovery::default();
     let mut calendar = None;
     let mut store_cache = None;
@@ -86,7 +89,9 @@ pub(crate) async fn run(
     loop {
         let step = async {
             if store_cache.is_none() {
-                let source = Publisher::connect(&c.redis_url, &c.prefix(), i).await?;
+                let source = Publisher::connect(&c.redis_url, &c.prefix(), i)
+                    .await?
+                    .with_runtime(j.runtime().cloned());
                 store_cache = Some(Store::new(source, &c.prefix(), i));
             }
             let store = store_cache.as_ref().ok_or(Error::RedisUnavailable)?;

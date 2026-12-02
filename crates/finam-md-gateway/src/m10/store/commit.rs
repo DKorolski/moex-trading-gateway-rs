@@ -193,6 +193,7 @@ impl Store {
         plan: &Plan,
         inventory: Inventory,
     ) -> Result<Published> {
+        self.source.validate_live().await?;
         let result = self.commit_inner(s, plan, inventory).await;
         if result.is_err() {
             *self.cache.lock().await = None;
@@ -234,31 +235,40 @@ impl Store {
         })
         .map_err(|_| Error::CanonicalIntegrity)?;
         let tail = prior.tail.clone().unwrap_or_default();
-        let script = redis::Script::new(COMMIT);
-        let mut q = script.prepare_invoke();
-        q.key(&self.slots)
-            .key(self.source.stream_key())
-            .key(&self.frontier)
-            .arg(&id)
-            .arg(&sha)
-            .arg(&payload)
-            .arg(format!("{}-0", s.open_ms))
-            .arg(format!("{}-0", s.close_ms - 1))
-            .arg(prior.marker.as_deref().unwrap_or(""))
-            .arg(tail.0)
-            .arg(tail.1)
-            .arg(tail.2)
-            .arg(&marker)
-            .arg(inventory.tokens.len());
+        let mut args = vec![
+            id.clone(),
+            sha.clone(),
+            payload.clone(),
+            format!("{}-0", s.open_ms),
+            format!("{}-0", s.close_ms - 1),
+            prior.marker.clone().unwrap_or_default(),
+            tail.0,
+            tail.1,
+            tail.2,
+            marker.clone(),
+            inventory.tokens.len().to_string(),
+        ];
         for (id, hash, bytes) in inventory.tokens {
-            q.arg(id).arg(hash).arg(bytes);
+            args.extend([id, hash, bytes]);
         }
         let mut c = self.source.connection();
-        let reply: Vec<String> =
-            tokio::time::timeout(Duration::from_secs(3), q.invoke_async(&mut c))
-                .await
-                .map_err(|_| Error::RedisUnavailable)?
-                .map_err(|_| Error::RedisUnavailable)?;
+        let reply = self
+            .source
+            .invoke(
+                COMMIT,
+                &[
+                    self.slots.clone(),
+                    self.source.stream_key().to_owned(),
+                    self.frontier.clone(),
+                ],
+                &args,
+                crate::continuous::fence::Change {
+                    tail: (self.slots.clone(), current.clone()),
+                    frontier: Some((self.frontier.clone(), marker.clone())),
+                    ranges: vec![(s.open_ms, s.close_ms)],
+                },
+            )
+            .await?;
         let outcome = match reply.first().map(String::as_str) {
             Some("APPENDED") => Published::Appended,
             Some("DUPLICATE") => {

@@ -26,6 +26,7 @@ struct Archive {
     old_archive: Option<String>,
     rows: BTreeMap<String, Vec<data::Token>>,
     frontiers: BTreeMap<String, Option<String>>,
+    closed_m1: BTreeMap<String, Vec<(crate::m10::store::Eod, Vec<crate::m10::Slot>)>>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,6 +58,9 @@ async fn range(
     floor: i64,
     cap: usize,
 ) -> Result<Vec<data::Token>> {
+    if floor == 0 {
+        return Ok(Vec::new());
+    } // no Redis stream ID exists below 0-0
     let mut out = Vec::new();
     let mut cursor = "-".to_owned();
     let mut bytes = 0usize;
@@ -156,7 +160,6 @@ pub(super) async fn run(c: &Config) -> Result<serde_json::Value> {
     if super::operator_pending(&disk)? || super::operations::blocked(&disk)? {
         return Err(Error::LifecycleHold);
     }
-    data::check_descriptor_for(c, &disk, false).await?;
     if !disk.exists("attempt.json")? {
         return Err(Error::LifecycleHold);
     }
@@ -164,6 +167,7 @@ pub(super) async fn run(c: &Config) -> Result<serde_json::Value> {
     if attempt.phase != "terminal" || !attempt.orderly {
         return Err(Error::LifecycleHold);
     }
+    data::check_stopped_identity(c, &disk, &attempt).await?;
     let holds: BTreeMap<String, Hold> = if disk.exists("holds.json")? {
         disk.read("holds.json")?
     } else {
@@ -173,7 +177,7 @@ pub(super) async fn run(c: &Config) -> Result<serde_json::Value> {
         return Err(Error::LifecycleHold);
     }
     let pending = blocked(&disk)?;
-    data::validate_prior(c, &attempt.points).await?;
+    // check_stopped_identity already verified the durable stop anchors.
     let checked = if pending {
         None
     } else {
@@ -224,12 +228,37 @@ pub(super) async fn run(c: &Config) -> Result<serde_json::Value> {
                 .transpose()?
                 .unwrap_or(day);
             let base = format!("{}:{lane}", c.prefix());
-            let m1 = next_floor(
+            let mut m1 = next_floor(
                 day - i64::from(k.retention.m1_days) * DAY,
                 open.min(tail_day),
                 first(&mut conn, &format!("{base}:m1")).await?,
                 old.m1,
             );
+            for (id, _, _) in
+                range(&mut conn, &format!("{base}:m1"), m1, k.capacity.max_m1_rows).await?
+            {
+                let at = id
+                    .split_once('-')
+                    .ok_or(Error::CanonicalIntegrity)?
+                    .0
+                    .parse::<i64>()
+                    .map_err(|_| Error::CanonicalIntegrity)?;
+                let row_day = crate::m10::calendar::day_start(at)?;
+                let covered = if let Some((p, _)) = plans
+                    .iter()
+                    .find(|(p, done)| *done && p.day_start_ms == row_day)
+                {
+                    p.admitted_calendar()?.permits_m1(at, at + 60000)
+                } else {
+                    false
+                };
+                if !covered {
+                    m1 = m1.min(row_day);
+                }
+            }
+            if m1 < old.m1 {
+                return Err(Error::LifecycleHold);
+            }
             let m10 = next_floor(
                 day - i64::from(k.retention.m10_days) * DAY,
                 open.min(latest_eod),
@@ -244,7 +273,7 @@ pub(super) async fn run(c: &Config) -> Result<serde_json::Value> {
             return Ok(serde_json::json!({"status":"NO_RETIREMENT_DUE","automatic_trim":false}));
         }
         let mut archive = Archive {
-            schema: "finam.md.closed-session-archive.v1".into(),
+            schema: "finam.md.closed-session-archive.v2".into(),
             binding: disk.binding.clone(),
             day,
             before,
@@ -252,6 +281,7 @@ pub(super) async fn run(c: &Config) -> Result<serde_json::Value> {
             old_archive: data::get(&mut conn, &format!("{}:retention-archive", c.prefix())).await?,
             rows: BTreeMap::new(),
             frontiers: BTreeMap::new(),
+            closed_m1: BTreeMap::new(),
         };
         for (lane, f) in &floors {
             for (suffix, floor, cap) in [
@@ -264,6 +294,38 @@ pub(super) async fn run(c: &Config) -> Result<serde_json::Value> {
                     .rows
                     .insert(key.clone(), range(&mut conn, &key, floor, cap).await?);
             }
+            let days: std::collections::BTreeSet<_> = archive.rows
+                [&format!("{}:{lane}:m1", c.prefix())]
+                .iter()
+                .map(|(id, _, _)| {
+                    id.split_once('-')
+                        .ok_or(Error::CanonicalIntegrity)?
+                        .0
+                        .parse::<i64>()
+                        .map_err(|_| Error::CanonicalIntegrity)
+                        .and_then(crate::m10::calendar::day_start)
+                })
+                .collect::<Result<_>>()?;
+            let instrument = *c
+                .instruments
+                .iter()
+                .find(|i| i.symbol().to_ascii_lowercase() == *lane)
+                .ok_or(Error::CanonicalIntegrity)?;
+            let store = crate::m10::store::Store::new(
+                crate::publication::Publisher::connect(&c.redis_url, &c.prefix(), instrument)
+                    .await?,
+                &c.prefix(),
+                instrument,
+            );
+            let mut proofs = Vec::new();
+            for day in days {
+                let (plan, _) = checked.plans[lane]
+                    .iter()
+                    .find(|(p, done)| p.day_start_ms == day && *done)
+                    .ok_or(Error::LifecycleHold)?;
+                proofs.push(store.verified_closed_day(plan).await?);
+            }
+            archive.closed_m1.insert(lane.clone(), proofs);
             let key = format!("{}:{lane}:m10-frontier", c.prefix());
             archive
                 .frontiers
@@ -308,7 +370,7 @@ pub(super) async fn run(c: &Config) -> Result<serde_json::Value> {
         return Err(Error::CanonicalIntegrity);
     }
     let archive: Archive = disk.read(&intent.archive)?;
-    if archive.binding != disk.binding || archive.schema != "finam.md.closed-session-archive.v1" {
+    if archive.binding != disk.binding || archive.schema != "finam.md.closed-session-archive.v2" {
         return Err(Error::CanonicalIntegrity);
     }
     let floors: BTreeMap<String, data::Floors> =
@@ -317,6 +379,37 @@ pub(super) async fn run(c: &Config) -> Result<serde_json::Value> {
     // expired rows may already have gone. Every remaining retired row must still
     // be literally present in the sealed archive before any further deletion.
     for (lane, f) in &floors {
+        let proofs = archive.closed_m1.get(lane).ok_or(Error::LifecycleHold)?;
+        for (e, slots) in proofs {
+            if e.plan.instrument.symbol().to_ascii_lowercase() != *lane
+                || crate::m10::store::Eod::build(e.plan.clone(), slots.clone(), e.completed_at_ms)?
+                    != *e
+            {
+                return Err(Error::CanonicalIntegrity);
+            }
+        }
+        for (id, _, _) in archive
+            .rows
+            .get(&format!("{}:{lane}:m1", c.prefix()))
+            .ok_or(Error::LifecycleHold)?
+        {
+            let at = id
+                .split_once('-')
+                .ok_or(Error::CanonicalIntegrity)?
+                .0
+                .parse::<i64>()
+                .map_err(|_| Error::CanonicalIntegrity)?;
+            let day = crate::m10::calendar::day_start(at)?;
+            let covered =
+                if let Some((e, _)) = proofs.iter().find(|(e, _)| e.plan.day_start_ms == day) {
+                    e.plan.admitted_calendar()?.permits_m1(at, at + 60000)
+                } else {
+                    false
+                };
+            if !covered {
+                return Err(Error::LifecycleHold);
+            }
+        }
         for (suffix, at, cap) in [
             ("m1", f.m1, k.capacity.max_m1_rows),
             ("m10", f.m10, k.capacity.max_m10_rows),

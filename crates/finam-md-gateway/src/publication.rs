@@ -149,6 +149,7 @@ pub struct Publisher {
     conn: redis::aio::ConnectionManager,
     stream: String,
     instrument: ShadowInstrument,
+    runtime: Option<std::sync::Arc<crate::continuous::Runtime>>,
 }
 pub(crate) const APPEND: &str = r#"
 local kind=redis.call('TYPE',KEYS[1]).ok
@@ -180,7 +181,45 @@ impl Publisher {
             conn,
             stream: format!("{prefix}:{}:m1", i.symbol().to_ascii_lowercase()),
             instrument: i,
+            runtime: None,
         })
+    }
+    pub(crate) fn with_runtime(
+        mut self,
+        r: Option<std::sync::Arc<crate::continuous::Runtime>>,
+    ) -> Self {
+        self.runtime = r;
+        self
+    }
+    pub(crate) async fn validate_live(&self) -> Result<()> {
+        if let Some(r) = &self.runtime {
+            r.validate_live().await?;
+        }
+        Ok(())
+    }
+    pub(crate) async fn invoke(
+        &self,
+        body: &str,
+        keys: &[String],
+        args: &[String],
+        change: crate::continuous::fence::Change,
+    ) -> Result<Vec<String>> {
+        let mut c = self.conn.clone();
+        if let Some(r) = &self.runtime {
+            return r.fenced_write(&mut c, body, keys, args, change).await;
+        }
+        let script = redis::Script::new(body);
+        let mut q = script.prepare_invoke();
+        for key in keys {
+            q.key(key);
+        }
+        for arg in args {
+            q.arg(arg);
+        }
+        tokio::time::timeout(Duration::from_secs(3), q.invoke_async(&mut c))
+            .await
+            .map_err(|_| Error::RedisUnavailable)?
+            .map_err(|_| Error::RedisUnavailable)
     }
     async fn read(&self, start: &str, end: &str, reverse: bool) -> Result<Option<Record>> {
         let mut c = self.conn.clone();
@@ -304,6 +343,7 @@ impl Publisher {
         r.ids.iter().map(|row| self.decode_row(row)).collect()
     }
     pub async fn checkpoint(&self) -> Result<Option<Record>> {
+        self.validate_live().await?;
         self.read("+", "-", true).await
     }
     /// Exclusive continuous reopen/maintenance only, never the hot M1 path.
@@ -357,19 +397,18 @@ impl Publisher {
         record.validate(self.instrument)?;
         let h = record.values_hash()?;
         let payload = serde_json::to_string(record).map_err(|_| Error::CanonicalIntegrity)?;
-        let mut c = self.conn.clone();
-        let script = redis::Script::new(APPEND);
-        let mut invocation = script.prepare_invoke();
-        invocation
-            .key(&self.stream)
-            .arg(record.id())
-            .arg(&h)
-            .arg(payload);
-        let r: Vec<String> =
-            tokio::time::timeout(Duration::from_secs(3), invocation.invoke_async(&mut c))
-                .await
-                .map_err(|_| Error::RedisUnavailable)?
-                .map_err(|_| Error::RedisUnavailable)?;
+        let r = self
+            .invoke(
+                APPEND,
+                std::slice::from_ref(&self.stream),
+                &[record.id(), h.clone(), payload.clone()],
+                crate::continuous::fence::Change {
+                    tail: (self.stream.clone(), (record.id(), h.clone(), payload)),
+                    frontier: None,
+                    ranges: vec![(record.open_ms, record.close_ms)],
+                },
+            )
+            .await?;
         let result = match r.first().map(String::as_str) {
             Some("APPENDED") => Published::Appended,
             Some("DUPLICATE") => Published::ExactDuplicate,

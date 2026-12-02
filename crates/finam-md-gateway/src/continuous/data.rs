@@ -145,6 +145,47 @@ pub(super) fn validate_info(
 pub(crate) async fn check_descriptor(c: &Config, disk: &Disk) -> Result<Descriptor> {
     check_descriptor_for(c, disk, true).await
 }
+pub(super) async fn check_stopped_identity(
+    c: &Config,
+    disk: &Disk,
+    a: &super::Attempt,
+) -> Result<()> {
+    let d = check_descriptor_for(c, disk, false).await?;
+    let mut conn = connection(c).await?;
+    if get(&mut conn, &format!("{}:started", c.prefix()))
+        .await?
+        .as_deref()
+        != Some(d.nonce.as_str())
+        || a.epoch.is_none()
+        || get(&mut conn, &format!("{}:write-epoch", c.prefix())).await? != a.epoch
+    {
+        return Err(Error::LifecycleHold);
+    }
+    if !super::maintenance::blocked(disk)? {
+        let floor = if disk.exists("retention.json")? {
+            Some(disk.read::<String>("retention.json")?)
+        } else {
+            None
+        };
+        let reference = if disk.exists("maintenance.json")? {
+            let m: serde_json::Value = disk.read("maintenance.json")?;
+            Some(
+                m["archive_hash"]
+                    .as_str()
+                    .ok_or(Error::LifecycleHold)?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        if get(&mut conn, &format!("{}:retention", c.prefix())).await? != floor
+            || get(&mut conn, &format!("{}:retention-archive", c.prefix())).await? != reference
+        {
+            return Err(Error::LifecycleHold);
+        }
+    }
+    validate_prior(c, &a.points).await
+}
 pub(crate) async fn check_descriptor_for(
     c: &Config,
     disk: &Disk,
@@ -385,13 +426,16 @@ pub async fn initialize(c: &Config) -> Result<()> {
         r#"
 local old=redis.call('GET',KEYS[1])
 if old and old~=ARGV[1] then return 'FOREIGN' end
-for n=2,#KEYS do if redis.call('TYPE',KEYS[n]).ok~='none' then return 'NOT_EMPTY' end end
-if old then return 'EXACT' end
-redis.call('SET',KEYS[1],ARGV[1]);return 'CREATED'
+local epoch=redis.call('GET',KEYS[2])
+if epoch and (not old or epoch~=ARGV[2]) then return 'FOREIGN' end
+for n=3,#KEYS do if redis.call('TYPE',KEYS[n]).ok~='none' then return 'NOT_EMPTY' end end
+if old then if not epoch then return 'FOREIGN' end return 'EXACT' end
+redis.call('SET',KEYS[1],ARGV[1]);redis.call('SET',KEYS[2],ARGV[2]);return 'CREATED'
 "#,
     );
     let mut q = script.prepare_invoke();
     q.key(format!("{}:dataset", c.prefix()))
+        .key(format!("{}:write-epoch", c.prefix()))
         .key(format!("{}:retention", c.prefix()))
         .key(format!("{}:retention-archive", c.prefix()))
         .key(format!("{}:started", c.prefix()));
@@ -404,7 +448,7 @@ redis.call('SET',KEYS[1],ARGV[1]);return 'CREATED'
             ));
         }
     }
-    q.arg(&raw);
+    q.arg(&raw).arg(format!("{}:init", d.nonce));
     let reply: redis::RedisResult<String> =
         tokio::time::timeout(Duration::from_secs(3), q.invoke_async(&mut conn))
             .await

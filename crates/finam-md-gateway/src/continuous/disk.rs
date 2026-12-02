@@ -28,6 +28,8 @@ pub(crate) struct Disk {
     writes: Mutex<()>,
     readonly: bool,
     max_bytes: u64,
+    #[cfg(test)]
+    pub(super) fail_hold_rename_once: std::sync::atomic::AtomicBool,
 }
 fn ancestors(path: &Path) -> Result<()> {
     let uid = unsafe { libc::geteuid() };
@@ -98,6 +100,8 @@ impl Disk {
             writes: Mutex::new(()),
             readonly: false,
             max_bytes: k.capacity.archive_max_bytes,
+            #[cfg(test)]
+            fail_hold_rename_once: std::sync::atomic::AtomicBool::new(false),
         })
     }
     pub fn reader(c: &Config) -> Result<Self> {
@@ -117,6 +121,8 @@ impl Disk {
             writes: Mutex::new(()),
             readonly: true,
             max_bytes: k.capacity.archive_max_bytes,
+            #[cfg(test)]
+            fail_hold_rename_once: std::sync::atomic::AtomicBool::new(false),
         })
     }
     fn path(&self, name: &str) -> Result<PathBuf> {
@@ -238,6 +244,14 @@ impl Disk {
         f.write_all(&raw)
             .and_then(|_| f.sync_all())
             .map_err(|_| Error::InputFile)?;
+        #[cfg(test)]
+        if name == "holds.json"
+            && self
+                .fail_hold_rename_once
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Error::InputFile);
+        }
         std::fs::rename(&temporary, &path).map_err(|_| Error::InputFile)?;
         File::open(&self.root)
             .and_then(|v| v.sync_all())

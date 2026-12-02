@@ -165,7 +165,13 @@ async fn supervise(c: Config, auth: Arc<Upstream>) -> Result<()> {
                             return (false, Err(error));
                         }
                     }
-                    if matches!(e, Error::AuthBinding | Error::AuthLifetime | Error::Clock) {
+                    if matches!(
+                        e,
+                        Error::AuthBinding
+                            | Error::AuthLifetime
+                            | Error::Clock
+                            | Error::LifecycleHold
+                    ) {
                         let _ = s.send(true);
                     }
                     let _ = j.emit(
@@ -195,7 +201,13 @@ async fn supervise(c: Config, auth: Arc<Upstream>) -> Result<()> {
                     }
                 }
                 let _ = j.emit(
-                    if matches!(e, Error::AuthBinding | Error::AuthLifetime | Error::Clock) {
+                    if matches!(
+                        e,
+                        Error::AuthBinding
+                            | Error::AuthLifetime
+                            | Error::Clock
+                            | Error::LifecycleHold
+                    ) {
                         Event::SecurityHold
                     } else {
                         Event::SourceHold
@@ -214,6 +226,10 @@ async fn supervise(c: Config, auth: Arc<Upstream>) -> Result<()> {
         let (r, s, rx) = (r.clone(), stop.clone(), rx.clone());
         tasks.spawn(async move { (true, r.monitor(s, rx).await) });
     }
+    if let Some(r) = &runtime {
+        let (r, s, rx) = (r.clone(), stop.clone(), rx.clone());
+        tasks.spawn(async move { (true, r.calendar_watch(s, rx).await) });
+    }
     let timeout = lifetime(c.run_for_seconds);
     tokio::pin!(timeout);
     let mut failed = runtime.as_ref().is_some_and(|r| r.has_holds());
@@ -231,7 +247,7 @@ async fn supervise(c: Config, auth: Arc<Upstream>) -> Result<()> {
                  failed|=result.is_err();
                  if monitor {if result.is_err(){break}}else{workers=workers.saturating_sub(1)}
              },
-             Some(Err(_))=>{failed=true;unclean=true;break},
+             Some(Err(_))=>{failed=true;unclean=true;if let Some(r)=&runtime{r.mark_unclean();}break},
          },
          _=async{let mut r=rx.clone();while !*r.borrow_and_update(){if r.changed().await.is_err(){break}}}=>break,
         }
@@ -239,9 +255,7 @@ async fn supervise(c: Config, auth: Arc<Upstream>) -> Result<()> {
     let _ = stop.send(true);
     let joined = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(r) = tasks.join_next().await {
-            if !matches!(r, Ok((_, Ok(())))) {
-                failed = true;
-            }
+            account_drain(r, &mut failed, &mut unclean, runtime.as_deref());
         }
     })
     .await;
@@ -264,6 +278,24 @@ async fn supervise(c: Config, auth: Arc<Upstream>) -> Result<()> {
         })
     } else {
         Ok(())
+    }
+}
+pub(crate) fn account_drain(
+    r: std::result::Result<(bool, Result<()>), tokio::task::JoinError>,
+    failed: &mut bool,
+    unclean: &mut bool,
+    runtime: Option<&crate::continuous::Runtime>,
+) {
+    match r {
+        Ok((_, Ok(()))) => {}
+        Ok((_, Err(_))) => *failed = true,
+        Err(_) => {
+            *failed = true;
+            *unclean = true;
+            if let Some(r) = runtime {
+                r.mark_unclean();
+            }
+        }
     }
 }
 pub(crate) async fn lifetime(seconds: Option<u64>) {
@@ -295,6 +327,9 @@ async fn worker_feed(
     mut rx: watch::Receiver<bool>,
     coverage: watch::Sender<Option<crate::m10::Coverage>>,
 ) -> Result<()> {
+    if c.continuous.is_some() != j.runtime().is_some() {
+        return Err(Error::Config);
+    }
     j.emit(Event::Start, 0, Details::default())?;
     let mut generation = 0u64;
     let recovery = crate::recovery::Recovery::default();
@@ -324,7 +359,10 @@ async fn worker_feed(
         match result {
             Ok(()) => break,
             Err(e) if !e.retryable() => {
-                if matches!(e, Error::AuthBinding | Error::AuthLifetime | Error::Clock) {
+                if matches!(
+                    e,
+                    Error::AuthBinding | Error::AuthLifetime | Error::Clock | Error::LifecycleHold
+                ) {
                     let _ = stop.send(true);
                 }
                 return Err(e);
@@ -492,7 +530,9 @@ async fn iteration(
     coverage.send_replace(None);
     let _coverage_guard = ClearCoverage(coverage.clone());
     let setup = async {
-        let publisher = Publisher::connect(&c.redis_url, &c.prefix(), i).await?;
+        let publisher = Publisher::connect(&c.redis_url, &c.prefix(), i)
+            .await?
+            .with_runtime(j.runtime().cloned());
         j.emit(Event::RedisConnected, gen, Details::default())?;
         let previous = publisher.checkpoint().await?;
         j.emit(

@@ -11,7 +11,7 @@ use crate::{
 use chrono::{DateTime, Utc};
 use serde_json::json;
 
-fn plan(i: ShadowInstrument, day: i64) -> Plan {
+pub(super) fn plan(i: ShadowInstrument, day: i64) -> Plan {
     plan_length(i, day, 36000000, 3)
 }
 fn plan_length(i: ShadowInstrument, day: i64, offset: i64, slots: i64) -> Plan {
@@ -110,7 +110,7 @@ async fn continuous_capacity_7_days_m1_32_days_m10_three_instruments_and_aof_rew
         "production_limits_final":false,"archive_90_days_not_claimed_as_hot_redis":true})
     );
 }
-async fn seed(c: &Config, days: &[(i64, bool)]) {
+pub(super) async fn seed(c: &Config, days: &[(i64, bool)]) {
     for i in &c.instruments {
         let source = Publisher::connect(&c.redis_url, &c.prefix(), *i)
             .await
@@ -141,7 +141,7 @@ async fn seed(c: &Config, days: &[(i64, bool)]) {
         }
     }
 }
-async fn fixture() -> (Directory, Config) {
+pub(super) async fn fixture() -> (Directory, Config) {
     let root = Directory::new();
     let c = config(&root, std::env::var("FINAM_MD_TEST_REDIS_URL").unwrap());
     policy(&c, json!([]));

@@ -118,6 +118,21 @@ pub(crate) struct Store {
     cache: tokio::sync::Mutex<Option<commit::VerifiedPrefix>>,
 }
 impl Store {
+    pub(crate) async fn verified_closed_day(&self, p: &Plan) -> Result<(Eod, Vec<Slot>)> {
+        let id = format!("{}-1", p.day_start_ms);
+        let rows = self.rows(&self.sessions, &id, &id, false, 1).await?;
+        let Session::Eod(e) = self
+            .decode_session(rows.first().ok_or(Error::CanonicalIntegrity)?)
+            .await?
+        else {
+            return Err(Error::CanonicalIntegrity);
+        };
+        let slots = self.day_slots(p).await?;
+        if e.plan != *p || Eod::build(p.clone(), slots.clone(), e.completed_at_ms)? != e {
+            return Err(Error::CanonicalIntegrity);
+        }
+        Ok((e, slots))
+    }
     pub fn new(source: Publisher, prefix: &str, i: ShadowInstrument) -> Self {
         let base = format!("{prefix}:{}", i.symbol().to_ascii_lowercase());
         Self {
@@ -206,6 +221,7 @@ impl Store {
         Ok(rows)
     }
     pub async fn session(&self) -> Result<Option<Session>> {
+        self.source.validate_live().await?;
         let rows = self.rows(&self.sessions, "+", "-", true, 1).await?;
         let Some(row) = rows.first() else {
             return Ok(None);
@@ -242,15 +258,30 @@ impl Store {
         }
         Ok(s)
     }
-    async fn append(&self, key: &str, id: &str, sha: &str, payload: &str) -> Result<Published> {
-        let mut c = self.source.connection();
-        let script = redis::Script::new(APPEND);
-        let mut q = script.prepare_invoke();
-        q.key(key).arg(id).arg(sha).arg(payload);
-        let r: Vec<String> = tokio::time::timeout(Duration::from_secs(3), q.invoke_async(&mut c))
-            .await
-            .map_err(|_| Error::RedisUnavailable)?
-            .map_err(|_| Error::RedisUnavailable)?;
+    async fn append(
+        &self,
+        key: &str,
+        id: &str,
+        sha: &str,
+        payload: &str,
+        ranges: Vec<(i64, i64)>,
+    ) -> Result<Published> {
+        let r = self
+            .source
+            .invoke(
+                APPEND,
+                &[key.to_owned()],
+                &[id.to_owned(), sha.to_owned(), payload.to_owned()],
+                crate::continuous::fence::Change {
+                    tail: (
+                        key.to_owned(),
+                        (id.to_owned(), sha.to_owned(), payload.to_owned()),
+                    ),
+                    frontier: None,
+                    ranges,
+                },
+            )
+            .await?;
         match r.first().map(String::as_str) {
             Some("APPENDED") => Ok(Published::Appended),
             Some("DUPLICATE") => Ok(Published::ExactDuplicate),
@@ -286,6 +317,14 @@ impl Store {
                 &id,
                 &sha,
                 &serde_json::to_string(s).map_err(|_| Error::CanonicalIntegrity)?,
+                match s {
+                    Session::Plan(p) => p,
+                    Session::Eod(e) => &e.plan,
+                }
+                .labels
+                .iter()
+                .map(|label| (*label, *label + 600000))
+                .collect(),
             )
             .await?;
         let rows = self.rows(&self.sessions, &id, &id, false, 1).await?;

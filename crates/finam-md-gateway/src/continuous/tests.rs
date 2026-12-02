@@ -31,8 +31,20 @@ pub(crate) fn config(root: &Directory, url: String) -> Config {
     })).unwrap()).unwrap()
 }
 pub(crate) fn policy(c: &Config, windows: serde_json::Value) {
+    let mut windows = windows;
     let n = now();
     let path = &c.continuous.as_ref().unwrap().calendar_policy_file;
+    if let Ok(raw) = std::fs::read(path) {
+        if let Ok(old) = serde_json::from_slice::<serde_json::Value>(&raw) {
+            if let Some(prior) = old["windows"].as_array() {
+                for w in prior {
+                    if !windows.as_array().unwrap().contains(w) {
+                        windows.as_array_mut().unwrap().push(w.clone());
+                    }
+                }
+            }
+        }
+    }
     let revision = std::fs::read(path)
         .ok()
         .and_then(|v| serde_json::from_slice::<serde_json::Value>(&v).ok())
@@ -244,6 +256,7 @@ fn status_never_promotes_stale_stopped_or_hold_to_readiness() {
             points: BTreeMap::new(),
             holds_hash: hash(&BTreeMap::<String, Hold>::new()).unwrap(),
             reason: None,
+            epoch: None,
         },
         true,
     )
@@ -261,6 +274,46 @@ fn status_never_promotes_stale_stopped_or_hold_to_readiness() {
     assert_eq!(v["lines"]["imoexf:60"]["fresh_ws_data"], false);
     assert_eq!(v["model_readiness"], false);
     assert_eq!(v["server_validation"], "NOT_RUN_FILE_ONLY");
+    s.process = "RUNNING".into();
+    s.at_ms = now();
+    let line = s.lines.get_mut("imoexf:60").unwrap();
+    line.phase = "CONNECTING".into();
+    line.generation = 2;
+    line.last_ws_generation = Some(1);
+    line.plan_day_ms = Some(crate::m10::calendar::day_start(now()).unwrap() - 86400000);
+    line.accounted_slots = Some(102);
+    line.next_due_at_ms = None;
+    s.schedule
+        .insert("imoexf".into(), ("unknown".into(), now()));
+    d.write("status.json", &s, true).unwrap();
+    let v = inspect(&c).unwrap();
+    assert_eq!(v["lines"]["imoexf:60"]["recent_ws_data"], true);
+    assert_eq!(v["lines"]["imoexf:60"]["fresh_ws_data"], false);
+    assert_eq!(
+        v["lines"]["imoexf:60"]["canonical_accounting_current"],
+        false
+    );
+    assert_eq!(v["lines"]["imoexf:60"]["accounting_status"], "UNKNOWN");
+    s.process = "RUNNING".into();
+    s.at_ms = now();
+    let line = s.lines.get_mut("imoexf:60").unwrap();
+    line.phase = "CONNECTING".into();
+    line.generation = 2;
+    line.last_ws_generation = Some(1);
+    line.plan_day_ms = Some(crate::m10::calendar::day_start(now()).unwrap() - 86400000);
+    line.accounted_slots = Some(102);
+    line.next_due_at_ms = None;
+    s.schedule
+        .insert("imoexf".into(), ("unknown".into(), now()));
+    d.write("status.json", &s, true).unwrap();
+    let v = inspect(&c).unwrap();
+    assert_eq!(v["lines"]["imoexf:60"]["recent_ws_data"], true);
+    assert_eq!(v["lines"]["imoexf:60"]["fresh_ws_data"], false);
+    assert_eq!(
+        v["lines"]["imoexf:60"]["canonical_accounting_current"],
+        false
+    );
+    assert_eq!(v["lines"]["imoexf:60"]["accounting_status"], "UNKNOWN");
 }
 
 #[test]
