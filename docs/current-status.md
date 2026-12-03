@@ -1,5 +1,25 @@
 # Current status — FINAM migration / ALOR parity
 
+## Continuous MD / focused REST-resync source — 2026-12-03
+
+FIRST START ACCEPT for source `79831a02` remains; the operating gateway is
+RUNNING DEGRADED with the original IMOEXF:60 PROTOCOL HOLD. Independent
+observation evidence accepted: one process, consistent M10 prefixes and healthy
+peer isolation. The original IMOEXF failure and the older RI failure remain
+ROOT_CAUSE_UNPROVEN, not one established incident.
+
+The [focused REST-resync diagnostic candidate](stage-8/finam-md-rest-resync-diagnostics-20261203.md)
+preserves typed fetch/admission rejection evidence, strictly allowlisted temporary
+recovery,600s/2s and canonical/calendar/dataset fencing. Targeted local Rust and
+loopback/Redis gates are the source acceptance evidence; SOURCE REVIEW is pending.
+No VPS patch/restart/re-init/acknowledge, Redis/ACL change, models or orders.
+After SOURCE/RELEASE acceptance: separately approved managed same-dataset update,
+Redis left running, targeted IMOEXF:60 acknowledge only under separate authority.
+Maintenance/rewrite/export/trim/DB0/consumers remain closed. Long-term readiness
+and consumer delivery<=2s are not accepted. Calendar revision1 expires10 Dec00:00MSK.
+
+Earlier dated entries below are historical checkpoints, not current readiness.
+
 ## MD-only result and exit-evidence correction — 2026-11-27
 
 The R0 bounded run completed with original status **HOLD_OR_PARTIAL**. Data and

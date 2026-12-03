@@ -13,7 +13,10 @@ use sha2::{Digest, Sha256};
 use crate::{AccessToken, ShadowInstrument};
 
 mod observed;
-pub use observed::{PrimaryGetFailure, PrimaryScheduleSnapshotV1};
+pub use observed::{
+    PrimaryGetFailure, PrimaryGetMetadata, PrimaryGetReason, PrimaryGetRejection,
+    PrimaryScheduleSnapshotV1,
+};
 
 pub const STAGE8B_P1F_O2_FINAM_BASE_URL: &str = "https://api.finam.ru";
 pub const STAGE8B_P1F_O2_VENUE_SYMBOL: &str = "IMOEXF@RTSX";

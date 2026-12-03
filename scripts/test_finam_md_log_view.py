@@ -2,6 +2,16 @@ import unittest
 from zoneinfo import ZoneInfo
 from finam_md_log_view import render
 class LogView(unittest.TestCase):
+    def test_rest_resync_safe_fields_only_and_unknowns_never_echoed(self):
+        d=dict(stage='ADMISSION',reason={'SNAPSHOT':'BODY'},instrument='imoexf',auth_generation=16,connection_generation=4,
+            attempt_in_resync=1,request_start_ms=1796293200000,request_end_ms=1796293440000,retryable=False,
+            metadata=dict(http_status=200,transport_complete=True,observed_body_bytes=42,response_sha256='a'*64,raw='PRIVATE_TOKEN'))
+        row=dict(schema='finam.md.lifecycle.v1',event='REST_RESYNC_REJECTED',instrument='imoexf',at_ms=1796293442501,connection_generation=4,details=dict(rest_resync=d))
+        text=render(row,ZoneInfo('Europe/Moscow'))
+        for field in ('REST_RESYNC_REJECTED','rest_stage=ADMISSION','rest_reason=SNAPSHOT:BODY','rest_http_status=200','rest_auth_generation=16','rest_retryable=false','rest_response_sha256='+'a'*64):self.assertIn(field,text)
+        self.assertNotIn('PRIVATE',text)
+        d['reason']={'FETCH':'PRIVATE'};d['stage']='PRIVATE';d['fetch_failure']='PRIVATE';d['metadata']['response_sha256']='PRIVATE'
+        self.assertNotIn('PRIVATE',render(row,ZoneInfo('Europe/Moscow')))
     def test_continuous_instance_and_veto_closed_fields_only(self):
         v=dict(schema='finam.md.lifecycle.v1',event='PUBLICATION_VETO',instrument='imoexf',at_ms=1795680000000,connection_generation=2,
             instance_id='a'*64,details=dict(reason='CALENDAR_VETO',raw='PRIVATE'))

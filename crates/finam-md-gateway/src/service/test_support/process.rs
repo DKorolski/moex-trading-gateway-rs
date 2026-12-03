@@ -74,7 +74,22 @@ impl Process {
             }
         })
         .await
-        .expect("gateway process READY timeout")
+        .unwrap_or_else(|e| {
+            panic!(
+                "gateway fixture event {event} timeout: {e:?}; last transitions={:?}",
+                self.pending
+                    .iter()
+                    .rev()
+                    .take(32)
+                    .map(|v| (
+                        &v["instrument"],
+                        &v["timeframe_seconds"],
+                        &v["event"],
+                        &v["details"]["reason"]
+                    ))
+                    .collect::<Vec<_>>()
+            )
+        })
     }
     pub(super) async fn finish(&mut self, signal: i32) -> (ExitStatus, Vec<Value>) {
         if signal != 0 {

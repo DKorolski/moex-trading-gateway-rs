@@ -10,6 +10,7 @@ mod continuous;
 mod continuous_r1;
 mod process;
 mod resilience;
+mod rest_resync;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -24,6 +25,92 @@ pub(super) struct Wire {
     ws_origin: String,
 }
 impl Wire {
+    // Existing cfg(test) wire seam, now carrying the same safe typed fetch
+    // result into the real production resync/worker/supervisor path.
+    pub(super) async fn history_diagnosed(
+        &self,
+        i: ShadowInstrument,
+        token: &AccessToken,
+        plan: &ClosedM1RequestPlan,
+        meta: &mut PrimaryGetMetadata,
+    ) -> std::result::Result<ClosedM1SnapshotEvidenceV1, PrimaryGetRejection> {
+        let requested_at = Utc::now();
+        *meta = PrimaryGetMetadata {
+            requested_at_ms: Some(requested_at.timestamp_millis()),
+            ..Default::default()
+        };
+        let mut response = self
+            .http
+            .get(format!(
+                "{}/v1/instruments/{}/bars",
+                self.http_origin,
+                i.venue_symbol()
+            ))
+            .bearer_auth(token.as_str())
+            .query(&[
+                ("start", plan.start().timestamp_millis()),
+                ("end", plan.end().timestamp_millis()),
+                ("resync", 1),
+            ])
+            .send()
+            .await
+            .map_err(|e| PrimaryGetRejection::transport(e, false, meta))?;
+        meta.http_status = Some(response.status().as_u16());
+        meta.declared_body_bytes = response.content_length();
+        if let Some(e) = PrimaryGetRejection::http(response.status().as_u16(), meta) {
+            return Err(e);
+        }
+        let mut raw = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| PrimaryGetRejection::transport(e, true, meta))?
+        {
+            meta.observed_body_bytes += chunk.len() as u64;
+            if raw.len() + chunk.len() > broker_finam::sparse_m10::SNAPSHOT_MAX_BODY_BYTES {
+                return Err(PrimaryGetRejection::new(
+                    PrimaryGetFailure::Integrity,
+                    PrimaryGetReason::BodyLimit,
+                    meta,
+                ));
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        meta.transport_complete = true;
+        meta.response_sha256 = Some(crate::digest(&raw));
+        let raw_body = String::from_utf8(raw).map_err(|_| {
+            PrimaryGetRejection::new(
+                PrimaryGetFailure::Integrity,
+                PrimaryGetReason::BodyDecode,
+                meta,
+            )
+        })?;
+        let received_at = Utc::now();
+        meta.observed_at_ms = Some(received_at.timestamp_millis());
+        Ok(ClosedM1SnapshotEvidenceV1 {
+            policy: OBSERVED_M1_POLICY_V1.into(),
+            start: plan.start(),
+            end: plan.end(),
+            parts: vec![ClosedM1RestPartV1 {
+                method: "GET".into(),
+                endpoint: format!(
+                    "https://api.finam.ru/v1/instruments/{}/bars",
+                    i.venue_symbol()
+                ),
+                symbol: i.venue_symbol().into(),
+                timeframe: "TIME_FRAME_M1".into(),
+                start: plan.start(),
+                end: plan.end(),
+                requested_at,
+                received_at,
+                status: 200,
+                transport_complete: true,
+                declared_body_bytes: meta.declared_body_bytes,
+                response_sha256: meta.response_sha256.clone().unwrap(),
+                raw_body,
+            }],
+        })
+    }
     pub(super) async fn schedule(
         &self,
         i: ShadowInstrument,
@@ -160,6 +247,8 @@ struct State {
     failures: AtomicUsize,
     http_mode: AtomicUsize,
     ws_mode: AtomicUsize,
+    resync_mode: AtomicUsize,
+    imoexf_rest_attempts: AtomicUsize,
     disconnect: Notify,
     history_entered: Notify,
     history_release: Notify,
@@ -192,6 +281,8 @@ impl Fixture {
             failures: AtomicUsize::new(0),
             http_mode: AtomicUsize::new(0),
             ws_mode: AtomicUsize::new(0),
+            resync_mode: AtomicUsize::new(0),
+            imoexf_rest_attempts: AtomicUsize::new(0),
             disconnect: Notify::new(),
             history_entered: Notify::new(),
             history_release: Notify::new(),
@@ -303,6 +394,43 @@ async fn http_peer(mut socket: TcpStream, state: Arc<State>) {
                 .to_ascii_lowercase()
                 .contains("authorization: bearer dummy-access-"));
             state.history_calls.fetch_add(1, Ordering::SeqCst);
+            let imoexf = path.starts_with("/v1/instruments/IMOEXF@RTSX/")
+                || path.starts_with("/v1/instruments/IMOEXF%40RTSX/");
+            let imoexf_resync = imoexf && path.contains("resync=1");
+            if imoexf_resync {
+                let n = state.imoexf_rest_attempts.fetch_add(1, Ordering::SeqCst);
+                let mode = state.resync_mode.load(Ordering::SeqCst);
+                let status = match mode {
+                    100 if n == 0 => Some(503),
+                    101 => Some(503),
+                    104 => Some(501),
+                    105 => Some(401),
+                    _ => None,
+                };
+                if let Some(code) = status {
+                    let body = b"private-provider-body-do-not-log";
+                    let header=format!("HTTP/1.1 {code} fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len());
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(body).await;
+                    return;
+                }
+                if mode == 103 || mode == 106 || mode == 107 {
+                    let body = b"private-invalid-json-do-not-log";
+                    let declared = if mode == 106 || mode == 107 {
+                        1000
+                    } else {
+                        body.len()
+                    };
+                    let header=format!("HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n");
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(body).await;
+                    if mode == 107 {
+                        state.history_entered.notify_one();
+                        state.history_release.notified().await;
+                    }
+                    return;
+                }
+            }
             if state.http_mode.load(Ordering::SeqCst) == 2 {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
@@ -317,6 +445,7 @@ async fn http_peer(mut socket: TcpStream, state: Arc<State>) {
                 match k.as_ref() {
                     "start" => start = v.parse().unwrap(),
                     "end" => end = v.parse().unwrap(),
+                    "resync" => {}
                     _ => panic!("unknown query"),
                 }
             }
@@ -375,7 +504,11 @@ async fn http_peer(mut socket: TcpStream, state: Arc<State>) {
                     }
                 }
             }
-            if state.http_mode.load(Ordering::SeqCst) == 3 {
+            if imoexf_resync && state.resync_mode.load(Ordering::SeqCst) == 102 {
+                json!({"symbol":"USDRUBF@RTSX","bars":rows})
+            } else if imoexf_resync && state.resync_mode.load(Ordering::SeqCst) == 109 {
+                json!({"symbol":"IMOEXF@RTSX","bars":[]})
+            } else if state.http_mode.load(Ordering::SeqCst) == 3 {
                 json!({"symbol":"IMOEXF@RTSX"})
             } else {
                 json!({"symbol":u.path().split('/').nth(3).unwrap(),"bars":rows})

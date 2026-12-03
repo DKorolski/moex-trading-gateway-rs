@@ -1,6 +1,8 @@
 //! Additive typed single-GET path; legacy observed collection is unchanged.
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
+mod diagnostics;
+pub use diagnostics::{PrimaryGetMetadata, PrimaryGetReason, PrimaryGetRejection};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum PrimaryGetFailure {
@@ -34,6 +36,9 @@ fn status(code: u16) -> Result<(), PrimaryGetFailure> {
     }
 }
 fn transport(error: reqwest::Error) -> PrimaryGetFailure {
+    transport_kind(&error)
+}
+fn transport_kind(error: &reqwest::Error) -> PrimaryGetFailure {
     if error.is_timeout() {
         PrimaryGetFailure::Timeout
     } else if error.is_connect() {

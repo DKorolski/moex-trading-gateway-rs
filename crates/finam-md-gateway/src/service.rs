@@ -10,7 +10,8 @@ use crate::{
 use broker_core::event::Bar;
 use broker_finam::{
     sparse_m10::{AdmittedClosedM1Snapshot, ClosedM1RequestPlan},
-    PrimaryGetFailure, SecretToken, ShadowInstrument, Stage8bP1fO2GetOnlyClientV1,
+    PrimaryGetFailure, PrimaryGetMetadata, PrimaryGetReason, PrimaryGetRejection, SecretToken,
+    ShadowInstrument, Stage8bP1fO2GetOnlyClientV1,
 };
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
@@ -33,6 +34,7 @@ use tokio_tungstenite::{
     },
     MaybeTlsStream, WebSocketStream,
 };
+pub mod rest_resync;
 
 /// Production has only fixed-origin adapters. The loopback transport seam is
 /// compiled exclusively into tests, never selected by config/env in a release.
@@ -116,6 +118,37 @@ impl Upstream {
             PrimaryGetFailure::Authentication => Error::AuthBinding,
             _ => Error::Protocol,
         })
+    }
+    async fn history_diagnosed(
+        &self,
+        i: ShadowInstrument,
+        token: &broker_finam::AccessToken,
+        plan: &ClosedM1RequestPlan,
+        meta: &mut PrimaryGetMetadata,
+    ) -> std::result::Result<
+        broker_finam::sparse_m10::ClosedM1SnapshotEvidenceV1,
+        PrimaryGetRejection,
+    > {
+        #[cfg(test)]
+        if let Some(wire) = &self.wire {
+            return wire.history_diagnosed(i, token, plan, meta).await;
+        }
+        let client = if i == ShadowInstrument::Imoexf {
+            Stage8bP1fO2GetOnlyClientV1::new(self.account.clone())
+        } else {
+            Stage8bP1fO2GetOnlyClientV1::for_shadow_instrument(self.account.clone(), i)
+        }
+        .map_err(|_| {
+            PrimaryGetRejection::new(PrimaryGetFailure::Integrity, PrimaryGetReason::Route, meta)
+        })?;
+        client
+            .fetch_closed_m1_primary_diagnosed(
+                token,
+                plan,
+                &std::sync::atomic::AtomicU64::new(0),
+                meta,
+            )
+            .await
     }
 }
 
@@ -747,6 +780,7 @@ async fn resync(
             ..Default::default()
         },
     )?;
+    let mut attempt = 0u64;
     while start < cut {
         let end = (start + 15 * 60000).min(cut);
         let g = a.grant().await?;
@@ -755,15 +789,19 @@ async fn resync(
         let finish = DateTime::<Utc>::from_timestamp_millis(end).ok_or(Error::Range)?;
         let plan =
             ClosedM1RequestPlan::new(begin, finish, vec![finish]).map_err(|_| Error::Range)?;
-        let evidence = a.history(i, &g.token, &plan).await?;
-        let received = evidence.parts.first().ok_or(Error::Protocol)?.received_at;
-        let admitted = AdmittedClosedM1Snapshot::admit_for(i, evidence, &plan, Utc::now())
-            .map_err(|_| Error::Protocol)?;
+        attempt = attempt.checked_add(1).ok_or(Error::Range)?;
+        let evidence = rest_resync::fetch(a, i, &g, &plan, j, gen, attempt).await?;
+        let received = evidence.parts.first().map(|p| p.received_at);
+        let diagnostic =
+            rest_resync::Diagnostic::snapshot(i, gen, g.generation, attempt, &plan, &evidence);
+        let admitted = rest_resync::admit(i, evidence, &plan, j, diagnostic.clone())?;
+        let received = received.ok_or(Error::Protocol)?; // admit above diagnoses missing parts
         if known.iter().any(|r| {
             !admitted
                 .bars()
                 .any(|b| b.open_ts.timestamp_millis() == r.open_ms)
         }) {
+            rest_resync::reject(j, diagnostic.inventory_missing(), Error::CanonicalIntegrity)?;
             return Err(Error::CanonicalIntegrity);
         }
         for b in admitted.bars() {

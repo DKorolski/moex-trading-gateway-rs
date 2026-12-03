@@ -77,11 +77,32 @@ FOCUSED_R1_GATES = [
     'real_redis_committed_append_reply_loss_is_exactly_once',
     *[g for g in GATES if g.startswith('continuous_') and 'capacity_' not in g],
 ]
+REST_RESYNC_GATES = [
+    'rest_resync_transient_http_recovers_exact_prefix_without_live_credit',
+    'rest_resync_invalid_body_identity_truncation_unknown_http_stay_closed',
+    'rest_resync_missing_known_is_integrity_not_protocol_or_retry',
+    'rest_resync_persistent_transient_uses_original_600s_budget',
+    'rest_resync_stop_cancels_body_fetch_and_retry_backoff',
+    'rest_resync_body_deadline_is_fatal_with_received_metadata',
+    'rest_resync_durable_hold_isolates_peers_and_m10_after_actual_process_stop',
+    'driver_startup_stop_and_bad_history_never_claim_ready',
+    'driver_http_ws_redis_reconnect_resync_and_restart',
+    'm10_atomic_inventory_cas_prevents_contradictory_commit',
+    'm10_reopen_checks_interior_and_checkpoint_before_extension',
+    'r1_live_identity_and_known_witness_loss_block_all_mutations_and_stop_checkpoint',
+    'r1_m10_delayed_production_rest_veto_or_expiry_cannot_commit',
+    'continuous_actual_process_crash_is_not_clean_and_requires_explicit_ack',
+    'r1_transient_hold_fsync_failure_stays_unclean_after_successful_join_and_stop',
+    'r1_real_join_error_during_stop_drain_never_becomes_orderly',
+    'allowed_session_close_rebinds_but_unknown_error_and_binary_hold',
+]
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--output", type=Path, required=True, help="New evidence directory, never overwritten")
     ap.add_argument("--accepted-snapshot", type=Path, help="Original public R1 snapshot for strict Rust format compatibility replay")
-    ap.add_argument('--continuous-r1',action='store_true',help='Focused continuous correction gates; no repeated capacity/bounded campaigns')
+    focused=ap.add_mutually_exclusive_group()
+    focused.add_argument('--continuous-r1',action='store_true',help='Focused continuous correction gates; no repeated capacity/bounded campaigns')
+    focused.add_argument('--rest-resync',action='store_true',help='Focused REST diagnostics/retry gates, local fixtures only')
     args = ap.parse_args()
     server = shutil.which("redis-server")
     if not server:
@@ -95,6 +116,8 @@ def main():
              ROOT / "crates/broker-finam/src/o2_readonly.rs",
              ROOT / "crates/broker-finam/src/o2_readonly/observed.rs",
              ROOT / "crates/broker-finam/src/o2_readonly/observed/primary.rs"]
+    paths.extend(sorted((ROOT/'crates/broker-finam/src/o2_readonly/observed/primary').rglob('*.rs')))
+    paths.append(ROOT/'docs/stage-8/finam-md-rest-resync-diagnostics-20261203.md')
     paths.extend(sorted((ROOT / "deploy/finam-md-gateway/continuous-v1").rglob("*")))
     paths.extend(ROOT / p for p in ("crates/finam-md-gateway/README.md", "scripts/test_finam_md_log_view.py",
         "docs/stage-8/finam-md-continuous-lifecycle-plan-20261202.md",
@@ -149,7 +172,7 @@ def main():
             else:
                 raise RuntimeError("disposable Redis readiness timeout")
             env = dict(os.environ, FINAM_MD_TEST_REDIS_URL=f"redis://127.0.0.1:{port}/15")
-            gates=list(FOCUSED_R1_GATES if args.continuous_r1 else GATES)
+            gates=list(REST_RESYNC_GATES if args.rest_resync else FOCUSED_R1_GATES if args.continuous_r1 else GATES)
             if args.accepted_snapshot:
                 env["FINAM_MD_ACCEPTED_SNAPSHOT"]=str(args.accepted_snapshot.resolve())
                 gates.append("original_overnight_snapshot_still_passes_strict_rust_validation")
@@ -188,8 +211,12 @@ def main():
             put("disposable-redis-cleanup.json", json.dumps({"pid": redis.pid, "exited": redis.poll() is not None,
                 "loopback": True, "persistence": "enabled-only-by-continuous-fixtures-in-owned-temporary-directory"}).encode())
     run("clippy", ["cargo", "clippy", "-p", "finam-md-gateway", "--all-targets", "--offline", "--locked", "--", "-D", "warnings"])
+    if args.rest_resync:
+        run('broker-clippy',['cargo','clippy','-p','broker-finam','--lib','--offline','--locked','--','-D','warnings'])
     run("regressions", ["cargo", "test", "-p", "broker-core", "-p", "broker-finam", "--lib", "--offline", "--locked"])
     run("format", ["cargo", "fmt", "-p", "finam-md-gateway", "--check"])
+    if args.rest_resync:
+        run('broker-format',['cargo','fmt','-p','broker-finam','--check'])
     run("log-view", ["python3", "-B", "-m", "unittest", "discover", "-s", "scripts", "-p", "test_finam_md_log_view.py"])
     run("continuous-envelope", ["python3", "-B", "-m", "unittest", "discover", "-s", "deploy/finam-md-gateway/continuous-v1", "-p", "test_*.py"])
     run("native-debug-build", ["cargo", "build", "-p", "finam-md-gateway", "--offline", "--locked"])
@@ -199,9 +226,9 @@ def main():
     if before != pins():
         raise RuntimeError("source changed during qualification")
     put("SUMMARY.json", json.dumps({"status": "PASS_LOCAL_MD_M1_M10_NOT_OPERATIONAL_ACCEPTANCE",
-        "verification_scope":"FOCUSED_CONTINUOUS_R1" if args.continuous_r1 else "FULL_LOCAL_GATES",
+        "verification_scope":"FOCUSED_REST_RESYNC" if args.rest_resync else "FOCUSED_CONTINUOUS_R1" if args.continuous_r1 else "FULL_LOCAL_GATES",
         "new_r1_parent_gates":sum(g.startswith('r1_') for g in gates),
-        "capacity_campaign_repeated":not args.continuous_r1,
+        "capacity_campaign_repeated":not (args.continuous_r1 or args.rest_resync),
         "normal_tests": int(re.search(rb"test result: ok\. (\d+) passed;", normal.stdout).group(1)),
         "explicit_integration_gates": gates, "fixture_helpers_not_counted": True,
         "original_snapshot_strict_rust_replayed": bool(args.accepted_snapshot),

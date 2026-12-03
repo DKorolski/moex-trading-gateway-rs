@@ -44,6 +44,7 @@ pub enum Event {
     CandidateDiverged,
     ProtocolRejected,
     ProtocolControl,
+    RestResyncRejected,
     PublicationVeto,
 }
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -55,6 +56,8 @@ pub enum CandidateStage {
 }
 #[derive(Default, Serialize)]
 pub struct Details {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rest_resync: Option<crate::service::rest_resync::Diagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub candidate_stage: Option<CandidateStage>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -104,6 +107,8 @@ pub struct Journal {
     protocol_rejections: AtomicU64,
     protocol_controls: AtomicU64,
     veto_diagnostics: AtomicU64,
+    rest_transient_diagnostics: AtomicU64,
+    rest_terminal_diagnostics: AtomicU64,
     runtime: Option<std::sync::Arc<crate::continuous::Runtime>>,
     #[cfg(test)]
     lines: std::sync::Mutex<Vec<serde_json::Value>>,
@@ -120,6 +125,8 @@ impl Journal {
             protocol_rejections: AtomicU64::new(0),
             protocol_controls: AtomicU64::new(0),
             veto_diagnostics: AtomicU64::new(0),
+            rest_transient_diagnostics: AtomicU64::new(0),
+            rest_terminal_diagnostics: AtomicU64::new(0),
             runtime: None,
             #[cfg(test)]
             lines: std::sync::Mutex::new(Vec::new()),
@@ -174,7 +181,13 @@ impl Journal {
     /// Repeated recoverable controls cannot exhaust rejecting-branch diagnostics.
     /// Suppression allocates no sequence number and does not alter retry policy.
     pub fn emit_bounded(&self, event: Event, generation: u64, details: Details) -> Result<()> {
-        let budget = if event == Event::CandidateDiverged {
+        let budget = if event == Event::RestResyncRejected {
+            if details.rest_resync.as_ref().is_some_and(|d| d.retryable) {
+                &self.rest_transient_diagnostics
+            } else {
+                &self.rest_terminal_diagnostics
+            }
+        } else if event == Event::CandidateDiverged {
             &self.candidate_diagnostics
         } else if event == Event::ProtocolControl {
             &self.protocol_controls
