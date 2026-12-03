@@ -1,5 +1,10 @@
 # Architecture
 
+Current standalone-MD/consumer separation and runtime-vs-legacy boundaries:
+[03-Dec engineering handoff](handoffs/2026-12-03-engineer-transition/PROJECT_RU.md).
+The historical broker/execution layout below does not imply those paths are
+connected to the operating MD gateway or authorized for real orders.
+
 The new project is a broker-neutral MOEX gateway, not a Finam-only port of the legacy Alor gateway.
 
 ## Shape

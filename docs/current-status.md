@@ -1,6 +1,28 @@
 # Current status — FINAM migration / ALOR parity
 
-## Continuous MD / focused REST-resync source — 2026-12-03
+## Reviewer transition / managed-update ACCEPT — 2026-12-03
+
+Start with the [full project handoff](handoffs/2026-12-03-engineer-transition/README_RU.md).
+Operating9b0fd7d4 has SOURCE/RELEASE and managed-update PHASE B RESULT ACCEPT.
+One selective IMOEXF:60 ACK and one START resumed continuous-v1; nine canonical
+prefixes and Redis identity preserved. Latest accepted saved snapshot03-Dec
+21:32:48.797MSK: three M1 READY/fresh WS, three M10 CURRENT, empty holds,
+auth generations1/2/3. This is retained evidence, not a fresh handoff-time probe;
+EOD/night/next-session readiness is not inferred. Leave gateway running.
+
+Receipt2fc94716 received CHANGES REQUESTED(two P1/conflict P2). Correction1297708a:
+49 gateway unit/29 explicit Redis gates/42 Python plus broker/fmt/clippy/portable
+PASS; independent R1 SOURCE REVIEW PENDING. Not released/installed; receipt
+disabled. Consumers/models/orders/maintenance/rewrite/export/trim/DB0 CLOSED.
+Calendar rev1 expires10-Dec00:00MSK; rev2 DRAFT_NOT_CLEARED, fresh official review
+by08-Dec and separate permission required. Old ROOT_CAUSE_UNPROVEN/HOLD unchanged.
+
+This handoff branch adds documentation only over frozen1297708a. Main remains
+historicalab0235a7; inherited governance drift requires separate reconciliation.
+Git publication is not main merge/CI PASS/runtime authority. The entries below
+retain their own historical as-of and do not describe the post-update runtime.
+
+## Historical pre-managed-update REST-resync checkpoint — 2026-12-03
 
 FIRST START ACCEPT for source `79831a02` remains; the operating gateway is
 RUNNING DEGRADED with the original IMOEXF:60 PROTOCOL HOLD. Independent

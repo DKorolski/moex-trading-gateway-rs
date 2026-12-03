@@ -1,5 +1,11 @@
 # MOEX Trading Gateway RS
 
+Current engineering entry (03 December 2026):
+[full project handoff / operating MD / pending receipt R1](docs/handoffs/2026-12-03-engineer-transition/README_RU.md).
+Operating source9b0fd7d4 is accepted; consumers/orders remain closed. This branch
+also contains pending source1297708a, NOT the installed ELF. Dated stage notes
+below are historical; exact acceptance/evidence boundaries are in the handoff.
+
 Broker-neutral trading infrastructure for MOEX futures, written in Rust.
 
 The project is migrating an existing ALOR-based trading complex to FINAM while
