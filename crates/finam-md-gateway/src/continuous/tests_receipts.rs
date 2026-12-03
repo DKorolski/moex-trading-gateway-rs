@@ -14,7 +14,7 @@ use broker_finam::ShadowInstrument;
 use serde_json::json;
 use std::time::Duration;
 
-async fn setup() -> (Directory, Config, Arc<Runtime>, Store, Plan) {
+pub(super) async fn setup() -> (Directory, Config, Arc<Runtime>, Store, Plan) {
     let root = Directory::new();
     let mut c = config(&root, std::env::var("FINAM_MD_TEST_REDIS_URL").unwrap());
     c.m10_receipts = true;
@@ -57,7 +57,7 @@ async fn setup() -> (Directory, Config, Arc<Runtime>, Store, Plan) {
         p,
     )
 }
-async fn canonical(c: &Config) -> serde_json::Value {
+pub(super) async fn canonical(c: &Config) -> serde_json::Value {
     let mut conn = data::connection(c).await.unwrap();
     let mut all = serde_json::Map::new();
     for i in &c.instruments {
@@ -89,7 +89,7 @@ async fn canonical(c: &Config) -> serde_json::Value {
     }
     json!(all)
 }
-fn key(c: &Config, suffix: &str) -> String {
+pub(super) fn key(c: &Config, suffix: &str) -> String {
     format!("{}:imoexf:{suffix}", c.prefix())
 }
 

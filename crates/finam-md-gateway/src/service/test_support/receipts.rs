@@ -82,6 +82,19 @@ async fn receipt_production_m10_actor_opt_in_publishes_and_stops() {
         .await
         .unwrap();
     assert_eq!(len, 3);
+    let receipts: Vec<(String, Vec<String>)> = redis::cmd("XRANGE")
+        .arg(format!("{}:imoexf:m10-receipts", c.prefix()))
+        .arg("-")
+        .arg("+")
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    for (_, fields) in receipts {
+        let raw = &fields[3];
+        let body: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(body["provenance"], "historical_catchup");
+        assert!(body["producer_live_from_open_ms"].is_i64());
+    }
     assert!(rows
         .iter()
         .filter(|r| r["event"] == "RECEIPT_PERSISTED")

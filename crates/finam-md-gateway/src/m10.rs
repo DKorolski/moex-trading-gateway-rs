@@ -81,6 +81,11 @@ pub(crate) async fn run(
     if c.continuous.is_some() != j.runtime().is_some() {
         return Err(Error::Config);
     }
+    if c.m10_receipts {
+        j.runtime()
+            .ok_or(Error::Config)?
+            .begin_receipt_observation(i)?;
+    }
     let recovery = crate::recovery::Recovery::default();
     let mut calendar = None;
     let mut store_cache = None;

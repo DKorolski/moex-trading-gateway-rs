@@ -24,14 +24,14 @@ def verify(fixture,root):
             values_sha256=fields['values_sha256'],payload_sha256=hashlib.sha256(fields['payload'].encode()).hexdigest(),
             close=slot['bar']['close'] if slot['bar'] else None)
     plan={k:body[k] for k in ('dataset','binding','nonce','instrument','plan_sha256','canonical_stream')};plan['labels']=p['labels']
-    identity=dict(plan);del identity['labels'];identity.update(model='offline-rust-wire-v1',params_sha256='fixture-only',mapping_sha256='fixture-only',session_rules_sha256='fixture-only',profile='weekday-only')
+    identity=dict(plan);del identity['labels'];identity.update(model='offline-rust-wire-v1',params_sha256='fixture-only',mapping_sha256='fixture-only',session_rules_sha256='fixture-only',profile='weekday-only',consumer_live_from_open_ms=p['labels'][0])
     with tempfile.TemporaryDirectory(prefix='finam-receipt-wire-fixture-') as temp:
         checkpoint=m.Checkpoint(Path(temp)/'state.json',identity,p['labels'],initialize=True);consumer=m.ConsumerFixture(checkpoint,plan)
         consumer.notify(dict(receipt=body,receipt_payload=raw,body_sha256=ack['receipt_sha256'],arrival_id=ack['receipt_id'],
             persistence_acknowledged_at_ms=ack['persistence_acknowledged_at_ms'],actual_available_at_ms=ack['persistence_acknowledged_at_ms'],
             verified_persistence_fixture_witness=True))
         result=consumer.step(rows,lambda:ack['persistence_acknowledged_at_ms']+1)
-        assert result=='LATE_RECOVERY_CONTEXT_ONLY' and checkpoint.read()['model_state']['live_admissions']==0
+        assert result=='WARMUP_REPLAY_CONTEXT_ONLY' and checkpoint.read()['model_state']['live_admissions']==0
     return dict(status='PASS_EXACT_RUST_JSON_BYTES_AND_OFFLINE_CONTEXT_BINDING',disposition=result,
         live_credit=False,canonical_validation_authority='Rust Store/Plan fixture; Python is not a production canonical validator',
         operational_reader=False,provider_calls=False,VPS=False)

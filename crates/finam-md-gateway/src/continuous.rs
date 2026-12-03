@@ -7,6 +7,8 @@ mod operations;
 mod receipts;
 #[cfg(test)]
 mod tests_receipts;
+#[cfg(test)]
+mod tests_receipts_r1;
 pub use operations::{export_day, rewrite};
 #[cfg(test)]
 pub(crate) mod focused;
@@ -109,6 +111,7 @@ pub(crate) struct Runtime {
     unsafe_exit: AtomicBool,
     broken_identity: AtomicBool,
     write_state: tokio::sync::Mutex<fence::State>,
+    receipt_cutovers: Mutex<BTreeMap<String, i64>>,
     #[cfg(test)]
     pub(crate) before_write: fence::TestBarrier,
     #[cfg(test)]
@@ -119,6 +122,10 @@ pub(crate) struct Runtime {
     pub(crate) before_resource_read: fence::TestBarrier,
     #[cfg(test)]
     pub(crate) before_receipt_write: fence::TestBarrier,
+    #[cfg(test)]
+    pub(crate) before_receipt_lookup: fence::TestBarrier,
+    #[cfg(test)]
+    pub(crate) before_receipt_policy_accept: fence::TestBarrier,
 }
 fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -326,6 +333,7 @@ impl Runtime {
             unsafe_exit: AtomicBool::new(false),
             broken_identity: AtomicBool::new(false),
             write_state: tokio::sync::Mutex::new(write_state),
+            receipt_cutovers: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
             before_write: fence::TestBarrier::default(),
             #[cfg(test)]
@@ -336,6 +344,10 @@ impl Runtime {
             before_resource_read: fence::TestBarrier::default(),
             #[cfg(test)]
             before_receipt_write: fence::TestBarrier::default(),
+            #[cfg(test)]
+            before_receipt_lookup: fence::TestBarrier::default(),
+            #[cfg(test)]
+            before_receipt_policy_accept: fence::TestBarrier::default(),
         });
         runtime.disk.write(
             "attempt.json",
@@ -682,7 +694,7 @@ impl Runtime {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {
             tokio::select! {biased;_=crate::service::wait_stop(&mut rx)=>return Ok(()),_=tick.tick()=>{}}
-            let checked = (|| {
+            let checked = async {
                 let proposed = self.policy()?;
                 // Emergency close never waits on Redis INFO or a blocked commit.
                 if proposed.disconnect(now()) {
@@ -693,12 +705,13 @@ impl Runtime {
                     let _ = stop.send(true);
                 }
                 // Effective updates serialize with admission, but the watcher
-                // never blocks its next emergency/expiry check on Redis work.
-                if let Ok(_admission) = self.write_state.try_lock() {
-                    self.accept_live_policy()?;
+                // receipt-only revocation is capped250ms and STOP-cancellable.
+                if let Ok(mut admission) = self.write_state.try_lock() {
+                    self.accept_receipt_calendar_policy(&mut admission).await?;
                 }
                 Ok(())
-            })();
+            };
+            let checked = tokio::select! {biased;_=crate::service::wait_stop(&mut rx)=>return Ok(()),r=checked=>r};
             if let Err(e) = checked {
                 let saved = self.latch_named("global".into(), e);
                 let _ = stop.send(true);

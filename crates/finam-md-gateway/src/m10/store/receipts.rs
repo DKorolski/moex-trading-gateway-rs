@@ -8,6 +8,20 @@ use crate::continuous::Runtime;
 pub(crate) enum Provenance {
     ObservedPublication,
     RecoveredContextOnly,
+    HistoricalCatchup,
+}
+pub(crate) fn eligible_provenance(
+    requested: Provenance,
+    open_ms: i64,
+    live_from: Option<i64>,
+) -> Provenance {
+    if requested == Provenance::ObservedPublication
+        && !live_from.is_some_and(|from| open_ms >= from)
+    {
+        Provenance::HistoricalCatchup
+    } else {
+        requested
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +45,9 @@ pub(crate) struct Receipt {
     pub terminal_slot: bool,
     pub instance: String,
     pub provenance: Provenance,
+    // Old immutable receipts without a cutover remain readable, but NOT_LIVE.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer_live_from_open_ms: Option<i64>,
     pub canonical_post_readback_at_ms: i64,
     pub receipt_prepared_at_ms: i64,
 }
@@ -59,6 +76,10 @@ impl Receipt {
             && self.canonical_post_readback_at_ms >= self.close_ms
             && self.receipt_prepared_at_ms >= self.canonical_post_readback_at_ms
             && self.receipt_prepared_at_ms <= now
+            && self.producer_live_from_open_ms.map_or(true, |from| {
+                from % 600000 == 0
+                    && (self.provenance != Provenance::ObservedPublication || self.open_ms >= from)
+            })
     }
 }
 
@@ -87,6 +108,16 @@ impl From<Error> for Failure {
     }
 }
 type ReceiptResult<T> = std::result::Result<T, Failure>;
+pub(crate) fn classify_reply(result: &[String]) -> ReceiptResult<()> {
+    match result.first().map(String::as_str) {
+        Some("FENCE") => Err(Failure::Canonical(Error::LifecycleHold)),
+        Some("SOURCE_CORRUPT") => Err(Failure::Canonical(Error::CanonicalIntegrity)),
+        Some("VETO") => Err(Failure::Canonical(Error::CalendarVeto)),
+        Some("STALE_EPOCH" | "CAPACITY" | "WITNESS_CHANGED") => Err(Failure::Unavailable),
+        Some("APPENDED" | "EXISTING") => Ok(()),
+        _ => Err(Failure::Conflict),
+    }
+}
 
 /// Arrival IDs are Redis '*', independent of canonical order. The identity index
 /// resolves old recovery after a newer receipt. Counts catch partial/index loss.
@@ -98,6 +129,7 @@ if kind(KEYS[4])~='string' or redis.call('GET',KEYS[4])~=g.marker or
    kind(KEYS[6])~='string' then return {'FENCE'} end
 local epoch=redis.call('GET',KEYS[6])
 if string.sub(epoch,1,#g.epoch_prefix)~=g.epoch_prefix then return {'FENCE'} end
+if epoch~=g.epoch then return {'STALE_EPOCH'} end
 local tm=redis.call('TIME');local now=tonumber(tm[1])*1000+math.floor(tonumber(tm[2])/1000)
 if now<g.valid_from_ms or now>=g.valid_until_ms then return {'VETO'} end
 for _,w in ipairs(g.windows) do if w.from_ms<g.to_ms and g.from_ms<w.to_ms then return {'VETO'} end end
@@ -231,6 +263,7 @@ impl Store {
             return Err(Failure::Canonical(Error::Clock));
         }
         let (dataset, binding, nonce, instance) = runtime.receipt_identity();
+        let live_from = runtime.receipt_live_from(self.instrument)?;
         let receipt = Receipt {
             schema: "finam.md.m10-publication-receipt.v1".into(),
             dataset,
@@ -249,7 +282,8 @@ impl Store {
             confirmed_empty: slot.bar.is_none(),
             terminal_slot: index + 1 == plan.labels.len(),
             instance,
-            provenance,
+            provenance: eligible_provenance(provenance, slot.open_ms, live_from),
+            producer_live_from_open_ms: live_from,
             canonical_post_readback_at_ms: at,
             receipt_prepared_at_ms: chrono::Utc::now().timestamp_millis(),
         };
@@ -295,14 +329,7 @@ impl Store {
         if discard_reply {
             return Err(Failure::Unavailable);
         }
-        match result.first().map(String::as_str) {
-            Some("FENCE") => return Err(Failure::Canonical(Error::LifecycleHold)),
-            Some("SOURCE_CORRUPT") => return Err(Failure::Canonical(Error::CanonicalIntegrity)),
-            Some("VETO") => return Err(Failure::Canonical(Error::CalendarVeto)),
-            Some("CAPACITY" | "WITNESS_CHANGED") => return Err(Failure::Unavailable),
-            Some("APPENDED" | "EXISTING") => {}
-            _ => return Err(Failure::Conflict),
-        }
+        classify_reply(&result)?;
         // Resolve by identity and reread the exact durable row/index/state. No
         // receipt acknowledgement timestamp is taken before this succeeds.
         args[7] = "LOOKUP".into();
@@ -315,6 +342,7 @@ impl Store {
                 (slot.open_ms, slot.close_ms),
             )
             .await?;
+        classify_reply(&looked)?;
         if looked.len() != 4 || looked[0] != "EXISTING" || looked[1..] != result[1..] {
             return Err(Failure::Conflict);
         }

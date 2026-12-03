@@ -64,6 +64,11 @@ class Checkpoint:
         model=body['model_state'];live=sum(v['disposition']=='TIMELY_LIVE_FIXTURE_ADMISSION' for v in body['dedup'])
         close=next((v['close'] for v in reversed(body['dedup']) if v['close'] is not None),None)
         if model['live_admissions']!=live or model['trade_executions']!=0 or model['last_close']!=close:raise BindingError('model state/dedup mismatch')
+        for item in body['dedup']:
+            if item['disposition']=='TIMELY_LIVE_FIXTURE_ADMISSION':
+                producer=item.get('producer_live_from_open_ms')
+                if item.get('delivery_mode')!='live' or item.get('consumer_live_from_open_ms')!=self.identity['consumer_live_from_open_ms'] or item['open_ms']<self.identity['consumer_live_from_open_ms'] or not isinstance(producer,int) or item['open_ms']<producer or item.get('producer_provenance')!='observed_publication' or not item['open_ms']+600000<=item['consumer_admitted_at_ms']<=item['open_ms']+602000:
+                    raise BindingError('checkpoint LIVE eligibility boundary')
         self._initial_missing=False
         return body
     def commit(self,prior,next_state,fault=None):
@@ -90,8 +95,12 @@ class Checkpoint:
 
 class ConsumerFixture:
     """Arrival notifications never establish canonical sequence or model order."""
-    def __init__(self,checkpoint,plan):
-        self.checkpoint=checkpoint;self.plan=copy.deepcopy(plan);self.notifications={}
+    def __init__(self,checkpoint,plan,admission_mode='warmup'):
+        self.checkpoint=checkpoint;self.plan=copy.deepcopy(plan);self.notifications={};self.blocked=False
+        if admission_mode not in ('live','warmup','replay'):raise BindingError('admission mode')
+        self.admission_mode=admission_mode
+        self.live_from=checkpoint.identity.get('consumer_live_from_open_ms')
+        if not isinstance(self.live_from,int) or self.live_from%600000:raise BindingError('consumer cutover')
         labels=plan['labels']
         if not labels or len(labels)>144 or labels!=sorted(set(labels)) or any(v%600000 for v in labels):raise BindingError('Plan')
         if checkpoint.labels!=labels:raise BindingError('checkpoint/Plan')
@@ -99,8 +108,17 @@ class ConsumerFixture:
         for key in ('dataset','binding','nonce','instrument','plan_sha256','canonical_stream'):
             if checkpoint.identity.get(key)!=plan[key]:raise BindingError('checkpoint/Plan identity')
     def notify(self,notification):
+        if self.blocked:raise ContextHold('terminal binding error; LIVE blocked')
+        try:return self._notify(notification)
+        except BindingError:
+            self.blocked=True
+            raise
+        except (ValueError,KeyError,TypeError) as error:
+            self.blocked=True
+            raise BindingError('invalid receipt structure; terminal binding') from error
+    def _notify(self,notification):
         n=copy.deepcopy(notification);body=n['receipt'];key=body['canonical_id']
-        if body.get('schema')!='finam.md.m10-publication-receipt.v1' or body.get('provenance') not in ('observed_publication','recovered_context_only'):
+        if body.get('schema')!='finam.md.m10-publication-receipt.v1' or body.get('provenance') not in ('observed_publication','recovered_context_only','historical_catchup'):
             raise BindingError('receipt schema/provenance')
         if body['dataset']!=self.plan['dataset'] or body['binding']!=self.plan['binding'] or body['nonce']!=self.plan['nonce'] or body['plan_sha256']!=self.plan['plan_sha256'] or body['instrument']!=self.plan['instrument'] or body['canonical_stream']!=self.plan['canonical_stream']:
             raise BindingError('foreign receipt binding')
@@ -128,6 +146,12 @@ class ConsumerFixture:
             raise BindingError('producer time order')
         return body
     def step(self,canonicals,clock,fault=None):
+        if self.blocked:raise ContextHold('terminal binding error; LIVE blocked')
+        try:return self._step(canonicals,clock,fault)
+        except BindingError:
+            self.blocked=True
+            raise
+    def _step(self,canonicals,clock,fault=None):
         prior=self.checkpoint.read();index=prior['next_index']
         if index==len(self.plan['labels']):return 'PLAN_COMPLETE'
         row=canonicals.get(self.plan['labels'][index])
@@ -146,6 +170,8 @@ class ConsumerFixture:
             trusted=notice['verified_persistence_fixture_witness']
             if not trusted or ack is None:disposition='PERSISTENCE_UNPROVEN_CONTEXT_ONLY'
             elif not body['receipt_prepared_at_ms']<=ack<=available<=admitted:raise BindingError('ack/availability/admission time order')
+            elif self.admission_mode!='live' or row['open_ms']<self.live_from:disposition='WARMUP_REPLAY_CONTEXT_ONLY'
+            elif not isinstance(body.get('producer_live_from_open_ms'),int) or body['producer_live_from_open_ms']%600000 or row['open_ms']<body['producer_live_from_open_ms']:disposition='PRODUCER_BOUNDARY_CONTEXT_ONLY'
             elif body['provenance']!='observed_publication' or admitted>row['close_ms']+2000:disposition='LATE_RECOVERY_CONTEXT_ONLY'
             else:disposition='TIMELY_LIVE_FIXTURE_ADMISSION'
         next_state=copy.deepcopy(prior);next_state['next_index']+=1
@@ -155,6 +181,9 @@ class ConsumerFixture:
         # NO paper fills/position mutation, orders, retrospective execution or
         # callback before durable commit. This is not a strategy simulator.
         next_state['dedup'].append(dict(open_ms=row['open_ms'],values_sha256=row['values_sha256'],payload_sha256=row['payload_sha256'],
-            close=row['close'] if row['kind']=='bar' else None,disposition=disposition,consumer_admitted_at_ms=admitted,receipt_sha256=notice['body_sha256'] if notice else None))
+            close=row['close'] if row['kind']=='bar' else None,disposition=disposition,consumer_admitted_at_ms=admitted,
+            delivery_mode=self.admission_mode,consumer_live_from_open_ms=self.live_from,
+            producer_live_from_open_ms=body.get('producer_live_from_open_ms') if body else None,producer_provenance=body['provenance'] if body else None,
+            receipt_sha256=notice['body_sha256'] if notice else None))
         self.checkpoint.commit(prior,next_state,fault)
         return disposition

@@ -11,15 +11,15 @@ class Contracts(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
         self.labels=[600000,1200000,1800000]
         self.plan=dict(dataset='fixture-only',binding='b',nonce='n',instrument='imoexf',plan_sha256='plan',labels=self.labels,canonical_stream='fixture:m10')
-        self.identity=dict(model='fixture-v1',params_sha256='p',mapping_sha256='map',session_rules_sha256='session',profile='weekday-only',**{k:self.plan[k] for k in ('dataset','binding','nonce','instrument','plan_sha256','canonical_stream')})
+        self.identity=dict(model='fixture-v1',params_sha256='p',mapping_sha256='map',session_rules_sha256='session',profile='weekday-only',consumer_live_from_open_ms=self.labels[0],**{k:self.plan[k] for k in ('dataset','binding','nonce','instrument','plan_sha256','canonical_stream')})
         self.checkpoint=Checkpoint(Path(self.temp.name)/'state.json',self.identity,self.labels,initialize=True)
-        self.consumer=ConsumerFixture(self.checkpoint,self.plan)
+        self.consumer=ConsumerFixture(self.checkpoint,self.plan,admission_mode='live')
         self.rows={v:dict(open_ms=v,close_ms=v+600000,plan_sha256='plan',instrument='imoexf',kind='bar',values_sha256=str(v),payload_sha256='payload'+str(v),close='100') for v in self.labels}
     def receipt(self,index=0,provenance='observed_publication',ack=True):
         r=self.rows[self.labels[index]];t=r['close_ms'];body=dict(schema='finam.md.m10-publication-receipt.v1',dataset='fixture-only',binding='b',nonce='n',
             instrument='imoexf',timeframe_seconds=600,canonical_stream='fixture:m10',canonical_id=str(r['open_ms'])+'-0',values_sha256=r['values_sha256'],
             payload_sha256=r['payload_sha256'],plan_sha256='plan',plan_index=index,open_ms=r['open_ms'],close_ms=t,
-            confirmed_empty=r['kind']=='confirmed-empty',terminal_slot=index==2,instance='fixture-instance',provenance=provenance,
+            confirmed_empty=r['kind']=='confirmed-empty',terminal_slot=index==2,instance='fixture-instance',provenance=provenance,producer_live_from_open_ms=self.labels[0],
             canonical_post_readback_at_ms=t+1100,receipt_prepared_at_ms=t+1150)
         return dict(receipt=body,receipt_payload=encode(body).decode(),body_sha256=digest(body),arrival_id=str(9000-index)+'-0',persistence_acknowledged_at_ms=t+1200 if ack else None,
             actual_available_at_ms=t+1250,verified_persistence_fixture_witness=ack)
@@ -52,6 +52,7 @@ class Contracts(unittest.TestCase):
         for key,value in [('binding','foreign'),('plan_sha256','foreign')]:
             n=self.receipt();n['receipt'][key]=value;n['body_sha256']=digest(n['receipt'])
             with self.assertRaises(BindingError):self.consumer.notify(n)
+        self.consumer=ConsumerFixture(self.checkpoint,self.plan,admission_mode='live')
         n=self.receipt();n['persistence_acknowledged_at_ms']=0;self.consumer.notify(n)
         with self.assertRaises(BindingError):self.consumer.step(self.rows,lambda:self.rows[self.labels[0]]['close_ms']+1500)
         self.assertEqual(self.checkpoint.read()['next_index'],0)
@@ -105,9 +106,47 @@ class Contracts(unittest.TestCase):
     def test_exact_raw_wire_hash_not_json_reencoding(self):
         n=self.receipt();n['receipt_payload']=json.dumps(n['receipt'],sort_keys=False,indent=2)
         with self.assertRaises(BindingError):self.consumer.notify(n)
+        with self.assertRaises(ContextHold):self.consumer.step(self.rows,lambda:self.rows[self.labels[0]]['close_ms']+1500)
+        self.consumer=ConsumerFixture(self.checkpoint,self.plan,admission_mode='live')
         n['body_sha256']=hashlib.sha256(n['receipt_payload'].encode()).hexdigest()
         self.consumer.notify(n)
         self.assertEqual(self.consumer.step(self.rows,lambda:self.rows[self.labels[0]]['close_ms']+1500),'TIMELY_LIVE_FIXTURE_ADMISSION')
+    def test_caught_conflicting_receipt_is_terminal_not_old_live_fallback(self):
+        good=self.receipt();self.consumer.notify(good);bad=copy.deepcopy(good);bad['receipt']['instance']='other'
+        bad['receipt_payload']=encode(bad['receipt']).decode();bad['body_sha256']=digest(bad['receipt'])
+        with self.assertRaises(BindingError):self.consumer.notify(bad)
+        with self.assertRaises(ContextHold):self.consumer.notify(good)
+        with self.assertRaises(ContextHold):self.consumer.step(self.rows,lambda:self.rows[self.labels[0]]['close_ms']+1900)
+        self.assertEqual(self.checkpoint.read()['next_index'],0)
+    def test_historical_first_append_inside_2s_is_context(self):
+        n=self.receipt(provenance='historical_catchup');n['receipt']['producer_live_from_open_ms']=self.labels[1]
+        n['receipt_payload']=encode(n['receipt']).decode();n['body_sha256']=digest(n['receipt']);self.consumer.notify(n)
+        self.assertEqual(self.consumer.step(self.rows,lambda:self.rows[self.labels[0]]['close_ms']+1900),'PRODUCER_BOUNDARY_CONTEXT_ONLY')
+        self.assertEqual(self.checkpoint.read()['model_state']['trade_executions'],0)
+    def test_replay_or_warmup_inside_2s_is_not_live(self):
+        for mode in ('replay','warmup'):
+            cp=Checkpoint(Path(self.temp.name)/(mode+'.json'),self.identity,self.labels,initialize=True)
+            consumer=ConsumerFixture(cp,self.plan,admission_mode=mode);consumer.notify(self.receipt())
+            self.assertEqual(consumer.step(self.rows,lambda:self.rows[self.labels[0]]['close_ms']+1900),'WARMUP_REPLAY_CONTEXT_ONLY')
+            self.assertEqual(cp.read()['model_state']['live_admissions'],0)
+        path=Path(self.temp.name)/'default-warmup.json';cp=Checkpoint(path,self.identity,self.labels,initialize=True)
+        consumer=ConsumerFixture(cp,self.plan);consumer.notify(self.receipt())
+        self.assertEqual(consumer.step(self.rows,lambda:self.rows[self.labels[0]]['close_ms']+1900),'WARMUP_REPLAY_CONTEXT_ONLY')
+    def test_old_receipt_without_boundary_never_mints_live(self):
+        n=self.receipt();del n['receipt']['producer_live_from_open_ms'];n['receipt_payload']=encode(n['receipt']).decode();n['body_sha256']=digest(n['receipt'])
+        self.consumer.notify(n);self.assertEqual(self.consumer.step(self.rows,lambda:self.rows[self.labels[0]]['close_ms']+1900),'PRODUCER_BOUNDARY_CONTEXT_ONLY')
+    def test_consumer_straddling_start_context_and_timely_rest_current_live(self):
+        ident=dict(self.identity,consumer_live_from_open_ms=self.labels[1])
+        cp=Checkpoint(Path(self.temp.name)/'late-consumer.json',ident,self.labels,initialize=True)
+        consumer=ConsumerFixture(cp,self.plan,admission_mode='live');consumer.notify(self.receipt())
+        self.assertEqual(consumer.step(self.rows,lambda:self.rows[self.labels[0]]['close_ms']+1900),'WARMUP_REPLAY_CONTEXT_ONLY')
+        # Canonical admission is trusted fixture data; REST is not itself a LIVE veto.
+        self.rows[self.labels[1]]['proof_kind']='rest_confirmed';consumer.notify(self.receipt(1))
+        self.assertEqual(consumer.step(self.rows,lambda:self.rows[self.labels[1]]['close_ms']+2000),'TIMELY_LIVE_FIXTURE_ADMISSION')
+    def test_checkpoint_live_relabelled_as_replay_is_rejected(self):
+        self.consumer.notify(self.receipt());self.consumer.step(self.rows,lambda:self.rows[self.labels[0]]['close_ms']+1900)
+        p=self.checkpoint.path;e=json.loads(p.read_bytes());e['body']['dedup'][0]['delivery_mode']='replay';e['sha256']=digest(e['body']);p.write_text(json.dumps(e))
+        with self.assertRaises(BindingError):self.checkpoint.read()
     def test_previous_context_actual_participation_eod_and_no_fallback(self):
         def s(day,**changes):return dict(date=day,instrument='imoexf',production_allowed=True,cancelled_or_test=False,actually_traded=True,
             instrument_participated=True,plan_verified=True,eod_verified=True,context_retained=True,**changes)
