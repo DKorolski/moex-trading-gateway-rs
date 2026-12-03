@@ -124,6 +124,16 @@ Retention7/32/90 дней — исходные tested M1/M10/archive парам�
 Ресурсы наблюдаются в эксплуатации: Redis memory/AOF, disk headroom, journal
 rotation. При запасе ресурсов не требуется сложная auto-maintenance до consumers.
 
+**Известный незакрытый дефект CONT-R1-1:** stopped maintenance имеет зазор между
+identity/archive precheck и destructive Lua mutation; independent synthetic
+counterexample допустил APPLIED после подмены dataset/retiring row. Это не
+исправлено и не было production incident. Core SOURCE ACCEPT798 ограничен
+run/init/managed resume/STOP/status, не всем CLI. Stopped rewrite/export также
+не получили blanket atomic-identity qualification. Первый deployment разрешён
+с исключением этих операций: destructive writer commands запрещены ACL,
+maintenance credentials/timers не provisioned. CLOSED — scope restriction,
+не утверждение устранения дефекта. Будущая maintenance correction отдельная.
+
 Calendar policy различает quiet/nontrading и exceptional veto/direct disconnect.
 File replace — proposal до effective revision/hash acceptance; expiry fail-closed.
 Rev1 действует до10.12 00:00МСК. Rev2 draft до17.12 structurally ACCEPT, но

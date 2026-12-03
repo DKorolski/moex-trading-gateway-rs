@@ -23,6 +23,8 @@
 Не использовать `main` как актуальный исходник MD: он остался на историческом
 `ab0235a753d7b14f13337506b8b659f0452d3661`. Source review acceptance, Git push,
 CI, Linux release, deployment и торговое разрешение — разные факты.
+Core acceptance не охватывает destructive maintenance: CONT-R1-1 остаётся
+известным дефектом исключённой stopped-operation поверхности, не «исправлен» scope.
 
 Последний принятый сохранённый runtime snapshot: **03.12 21:32:48.797 МСК**.
 В нём все три M1 READY, все три M10 CURRENT, HOLD map пустая, auth rotation есть.
