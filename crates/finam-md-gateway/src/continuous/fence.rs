@@ -183,7 +183,7 @@ impl Runtime {
         let mut state = self.write_state.lock().await;
         self.validate_locked(&mut state).await
     }
-    async fn validate_locked(&self, state: &mut State) -> Result<()> {
+    pub(super) async fn validate_locked(&self, state: &mut State) -> Result<()> {
         if self
             .broken_identity
             .load(std::sync::atomic::Ordering::SeqCst)

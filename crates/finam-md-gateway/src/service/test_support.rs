@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 mod continuous;
 mod continuous_r1;
 mod process;
+mod receipts;
 mod resilience;
 mod rest_resync;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -743,6 +744,7 @@ async fn ws_peer(socket: TcpStream, state: Arc<State>) {
 
 fn config(url: String, prefix: &str) -> Config {
     Config {
+        m10_receipts: false,
         schema_version: 1,
         run_id: prefix.into(),
         account_id: "fixture-selected".into(),

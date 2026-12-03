@@ -14,7 +14,7 @@ use serde_json::json;
 pub(super) fn plan(i: ShadowInstrument, day: i64) -> Plan {
     plan_length(i, day, 36000000, 3)
 }
-fn plan_length(i: ShadowInstrument, day: i64, offset: i64, slots: i64) -> Plan {
+pub(super) fn plan_length(i: ShadowInstrument, day: i64, offset: i64, slots: i64) -> Plan {
     let text = |at| {
         DateTime::<Utc>::from_timestamp_millis(at)
             .unwrap()

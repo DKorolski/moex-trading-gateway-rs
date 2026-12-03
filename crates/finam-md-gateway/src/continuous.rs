@@ -4,6 +4,9 @@ mod disk;
 pub(crate) mod fence;
 mod maintenance;
 mod operations;
+mod receipts;
+#[cfg(test)]
+mod tests_receipts;
 pub use operations::{export_day, rewrite};
 #[cfg(test)]
 pub(crate) mod focused;
@@ -114,6 +117,8 @@ pub(crate) struct Runtime {
     pub(crate) after_read_barrier: fence::TestBarrier,
     #[cfg(test)]
     pub(crate) before_resource_read: fence::TestBarrier,
+    #[cfg(test)]
+    pub(crate) before_receipt_write: fence::TestBarrier,
 }
 fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -329,6 +334,8 @@ impl Runtime {
             after_read_barrier: fence::TestBarrier::default(),
             #[cfg(test)]
             before_resource_read: fence::TestBarrier::default(),
+            #[cfg(test)]
+            before_receipt_write: fence::TestBarrier::default(),
         });
         runtime.disk.write(
             "attempt.json",

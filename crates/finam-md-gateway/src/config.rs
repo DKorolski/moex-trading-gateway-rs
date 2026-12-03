@@ -20,6 +20,12 @@ pub struct Config {
     /// Independent source projection only. Never attaches a model.
     #[serde(default)]
     pub m10: bool,
+    /// Future deployment opt-in. Existing continuous datasets/configs stay unchanged.
+    #[serde(default, skip_serializing_if = "receipt_disabled")]
+    pub m10_receipts: bool,
+}
+fn receipt_disabled(v: &bool) -> bool {
+    !*v
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -103,6 +109,9 @@ impl Config {
             }
             _ => false,
         };
+        if self.m10_receipts && (self.continuous.is_none() || !self.m10) {
+            return Err(Error::Config);
+        }
         if !lifecycle
             || !safe(&self.run_id)
             || !safe(&self.account_id)

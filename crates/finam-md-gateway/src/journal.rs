@@ -46,6 +46,14 @@ pub enum Event {
     ProtocolControl,
     RestResyncRejected,
     PublicationVeto,
+    ReceiptPersisted,
+    ReceiptUnavailable,
+}
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReceiptEvidenceFailure {
+    Unavailable,
+    Conflict,
 }
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -56,6 +64,14 @@ pub enum CandidateStage {
 }
 #[derive(Default, Serialize)]
 pub struct Details {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt_acknowledged_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt_failure: Option<ReceiptEvidenceFailure>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rest_resync: Option<crate::service::rest_resync::Diagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -109,6 +125,8 @@ pub struct Journal {
     veto_diagnostics: AtomicU64,
     rest_transient_diagnostics: AtomicU64,
     rest_terminal_diagnostics: AtomicU64,
+    receipt_success_diagnostics: AtomicU64,
+    receipt_failure_diagnostics: AtomicU64,
     runtime: Option<std::sync::Arc<crate::continuous::Runtime>>,
     #[cfg(test)]
     lines: std::sync::Mutex<Vec<serde_json::Value>>,
@@ -127,6 +145,8 @@ impl Journal {
             veto_diagnostics: AtomicU64::new(0),
             rest_transient_diagnostics: AtomicU64::new(0),
             rest_terminal_diagnostics: AtomicU64::new(0),
+            receipt_success_diagnostics: AtomicU64::new(0),
+            receipt_failure_diagnostics: AtomicU64::new(0),
             runtime: None,
             #[cfg(test)]
             lines: std::sync::Mutex::new(Vec::new()),
@@ -181,7 +201,11 @@ impl Journal {
     /// Repeated recoverable controls cannot exhaust rejecting-branch diagnostics.
     /// Suppression allocates no sequence number and does not alter retry policy.
     pub fn emit_bounded(&self, event: Event, generation: u64, details: Details) -> Result<()> {
-        let budget = if event == Event::RestResyncRejected {
+        let budget = if event == Event::ReceiptPersisted {
+            &self.receipt_success_diagnostics
+        } else if event == Event::ReceiptUnavailable {
+            &self.receipt_failure_diagnostics
+        } else if event == Event::RestResyncRejected {
             if details.rest_resync.as_ref().is_some_and(|d| d.retryable) {
                 &self.rest_transient_diagnostics
             } else {

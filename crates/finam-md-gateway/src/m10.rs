@@ -86,6 +86,7 @@ pub(crate) async fn run(
     let mut store_cache = None;
     let mut refresh = Instant::now();
     let mut pending = PendingInventory::default();
+    let mut receipt_recovery = store::receipts::RecoveryCursor::default();
     loop {
         let step = async {
             if store_cache.is_none() {
@@ -176,6 +177,24 @@ pub(crate) async fn run(
                 r.frontier(i, &plan, next)?;
             }
             pending.advance(&plan, next)?;
+            if c.m10_receipts
+                && next > 0
+                && (next == plan.labels.len() || now < plan.labels[next] + 599000)
+            {
+                receipt_recovery
+                    .one(
+                        store,
+                        &plan,
+                        next,
+                        &j,
+                        c.continuous
+                            .as_ref()
+                            .ok_or(Error::Config)?
+                            .capacity
+                            .max_m10_rows,
+                    )
+                    .await?;
+            }
             if next == plan.labels.len() {
                 if now < plan.close_ms() + 1000 {
                     return Ok(());
@@ -233,6 +252,27 @@ pub(crate) async fn run(
                 return Err(Error::AuthUnavailable);
             }
             let outcome = store.commit_slot(&candidate, &plan, current).await?;
+            let canonical_confirmed_at_ms = chrono::Utc::now().timestamp_millis();
+            if c.m10_receipts {
+                let provenance = if outcome == Published::Appended {
+                    store::receipts::Provenance::ObservedPublication
+                } else {
+                    store::receipts::Provenance::RecoveredContextOnly
+                };
+                store
+                    .record_receipt(
+                        &plan,
+                        label,
+                        &j,
+                        provenance,
+                        c.continuous
+                            .as_ref()
+                            .ok_or(Error::Config)?
+                            .capacity
+                            .max_m10_rows,
+                    )
+                    .await?;
+            }
             // commit_slot returned only after exact retained prefix/readback checks.
             pending = PendingInventory::default();
             if outcome != Published::ExactDuplicate {
@@ -248,7 +288,7 @@ pub(crate) async fn run(
                         last_open_ms: Some(label),
                         rows: Some(candidate.m1.len()),
                         finalized_at_ms: Some(candidate.checked_at_ms),
-                        confirmed_at_ms: Some(chrono::Utc::now().timestamp_millis()),
+                        confirmed_at_ms: Some(canonical_confirmed_at_ms),
                         ..Default::default()
                     },
                 )?;

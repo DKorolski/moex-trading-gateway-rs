@@ -1,5 +1,9 @@
 # FINAM independent MD gateway — M1 and opt-in M10/session
 
+Focused receipt/offline-binding source slice (03-Dec):
+[scope, invariants and limitations](../../docs/stage-8/finam-md-m10-receipt-offline-binding-20261203.md).
+`m10_receipts` is disabled by default. No working dataset, ACL or consumer activation.
+
 Continuous schema2 (source review slice 02-Dec): see
 [operations envelope](../../deploy/finam-md-gateway/continuous-v1/README_RU.md) and
 [future consumer contract](../../docs/stage-8/finam-md-continuous-consumer-contract-20261202.md).
