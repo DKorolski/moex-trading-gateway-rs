@@ -5,6 +5,7 @@ pub mod context;
 pub mod fixture;
 pub mod imoexf;
 pub mod local;
+pub mod reference;
 pub mod ri;
 pub mod ri_context;
 mod ri_engine;

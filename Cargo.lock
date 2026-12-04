@@ -688,6 +688,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "finam-shadow-consumer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "broker-core",
+ "broker-finam",
+ "chrono",
+ "finam-md-gateway",
+ "finam-shadow-models",
+ "libc",
+ "rusqlite",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "finam-shadow-models"
 version = "0.1.0"
 dependencies = [

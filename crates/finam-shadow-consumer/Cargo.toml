@@ -1,0 +1,21 @@
+[package]
+name = "finam-shadow-consumer"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Independent read-only IMOEXF reference consumer; no live timing or order route"
+
+[dependencies]
+anyhow.workspace = true
+broker-core = { path = "../broker-core" }
+broker-finam = { path = "../broker-finam" }
+finam-md-gateway = { path = "../finam-md-gateway" }
+finam-shadow-models = { path = "../finam-shadow-models" }
+chrono.workspace = true
+libc.workspace = true
+rusqlite.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+thiserror.workspace = true

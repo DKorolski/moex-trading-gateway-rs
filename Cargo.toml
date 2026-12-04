@@ -11,6 +11,7 @@ members = [
     "crates/runtime-durable-service",
     "crates/finam-signal-shadow",
     "crates/finam-md-gateway",
+    "crates/finam-shadow-consumer",
 ]
 
 [workspace.package]
