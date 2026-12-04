@@ -698,11 +698,13 @@ dependencies = [
  "finam-md-gateway",
  "finam-shadow-models",
  "libc",
+ "redis",
  "rusqlite",
  "rust_decimal",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+ "tokio",
 ]
 
 [[package]]

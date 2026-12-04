@@ -14,16 +14,16 @@ def verify():
         if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
             raise ValueError('changed protected surface: ' + name)
     cargo = (CRATE / 'Cargo.toml').read_text()
-    if any(dep in cargo for dep in ('redis.workspace', 'tokio.workspace', 'reqwest.workspace')):
-        raise ValueError('foundation unexpectedly contains operational transport dependencies')
+    if 'reqwest.workspace' in cargo:
+        raise ValueError('consumer must not acquire broker HTTP transport')
     for path in (CRATE / 'src').rglob('*.rs'):
         source = path.read_text()
-        if any(route in source for route in ('Publisher::', 'Runtime::', 'redis::cmd', 'reqwest::', 'tokio::net')):
-            raise ValueError('foundation must not create a transport/canonical writer: ' + str(path))
-    return dict(status='PASS_LOCAL_FOUNDATION_STRICT_SURFACES', source_baseline=pins['source_commit'],
+        if 'tests' not in path.parts and any(route in source for route in ('Publisher::', 'Runtime::', 'reqwest::', 'tokio::net')):
+            raise ValueError('consumer must not create a canonical writer/broker: ' + str(path))
+    return dict(status='PASS_CONSUMER_STRICT_SURFACES', source_baseline=pins['source_commit'],
                 protected_files=len(pins['sha256']), production_md_changed=False,
                 numerical_kernels_changed=False, live_admission=False,
-                operational_reader=False, native_qualification=False, deployment=False)
+                operational_reader=True, native_qualification=False, deployment=False)
 
 
 if __name__ == '__main__':

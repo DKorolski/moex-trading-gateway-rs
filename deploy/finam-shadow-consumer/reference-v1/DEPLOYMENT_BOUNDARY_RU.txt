@@ -1,0 +1,43 @@
+SOURCE PROPOSAL ONLY — установка, активация и operational ACL CLOSED.
+
+Перед будущим deployment нужны SOURCE ACCEPT, exact consumer release acceptance
+и отдельное разрешение владельца. Приведённые units сейчас не устанавливать.
+Нет [Install], Restart=no. Init — отдельная явная операция; run не создаёт DB.
+
+Обязателен отдельный Unix identity finam-imoexf-reference, НЕ UID работающего MD.
+Он не должен читать private writer credential, MD state или исполнять MD CLI.
+Fixture UID999/GID996 относится только к isolated tests, не к production consumer.
+Unit дополнительно закрывает MD private paths и outbound, кроме loopback Redis.
+
+reader_acl.py только вычисляет строку ACL. Никогда не применять её сейчас.
+Readonly ACL включает ровно five public canonical keys одного IMOEXF namespace.
+Нет receipt keys, M1, write epoch, ACK, CONFIG, EVAL, trim, write или ордерных keys.
+CLIENT SETINFO намеренно не разрешён (Redis7.0.15); необязательные SETINFO replies
+библиотеки не означают доступность/полномочия canonical read path.
+
+Config — owner600, exact identity/model/profile/calendar hashes, отдельный
+redis_secret_file owner600 с URL read-only identity /15 и loopback127.0.0.1.
+state_file — абсолютный путь, parent owner700; отдельный для каждого profile.
+Expected sessions — независимый согласованный список фактических сессий, не
+выборка доступных строк. Нужны две предыдущие eligible EOD сессии; если их нет,
+WAIT_CONTEXT, без fallback или выдачи seed за observed history. Для continuous-v1,
+начавшегося 03.12, first model day выбирается по реально доступным EOD inputs.
+Calendar source/clearing для такого deployment ещё отдельно согласовать.
+
+Сеть: только read-only Redis. FINAM production API/WS consumer не использует.
+Receipt может оставаться disabled. Нет зависимости от receipt R1 deployment.
+Reference state/trades counterfactual, не LIVE2s и не permission на исполнение.
+Process health RUNNING отдельно от WAIT_REDIS/WAIT_PLAN/WAIT_CONTEXT/
+WAIT_MODEL_POLICY/reference caught-up-to-retained. Source close и poll timestamp
+показываются раздельно. Caught-up-to-retained не означает fresh/timely LIVE.
+
+SQLite FULL/DELETE, writer flock, atomic cursor/dedup/state/outcomes. Reopen
+воспроизводит checkpoint. START создаёт новое generation. SIGINT/SIGTERM только
+останавливают reader; Redis/MD не меняются. Integrity/security -> durable blocked
+binding и exit70; temporary Redis/unsealed context -> WAIT/reconnect без latch.
+Сброс/acknowledge blocked binding этим CLI не предусмотрен.
+
+Лимит consumer DB контролируется до каждого poll (16MiB–1GiB, предложение64MiB).
+Рост ограничен остановкой, не скрытым auto trim. Journal namespace ограничен16MiB.
+Окончательные limits/размер долгого shadow-наблюдения утверждаются deployment.
+Никаких maintenance, rewrite, export/trim MD, orders или DB0.

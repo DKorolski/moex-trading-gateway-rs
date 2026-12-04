@@ -14,8 +14,10 @@ finam-md-gateway = { path = "../finam-md-gateway" }
 finam-shadow-models = { path = "../finam-shadow-models" }
 chrono.workspace = true
 libc.workspace = true
+redis.workspace = true
 rusqlite.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
+tokio.workspace = true

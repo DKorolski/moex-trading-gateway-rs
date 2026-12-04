@@ -5,7 +5,7 @@ use crate::{
     digest,
 };
 use anyhow::{ensure, Context, Result};
-use finam_shadow_models::reference::{ReferenceSession, PROFILE_SHA256};
+use finam_shadow_models::reference::{ModelPolicyWait, ReferenceSession, PROFILE_SHA256};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -285,6 +285,7 @@ impl Journal {
             .and_then(|day| self.consume(&day, expected_sessions, contexts));
         match result {
             Ok(commit) => Ok(commit),
+            Err(error) if error.downcast_ref::<ModelPolicyWait>().is_some() => Err(error),
             Err(error) => {
                 self.poisoned = true;
                 // No raw source data or credentials in the latch. If persistence
@@ -311,6 +312,35 @@ impl Journal {
             "foreign day/context"
         );
         let date = day.day()?;
+        for context in contexts {
+            let d = context.day()?.to_string();
+            let old: Option<(String, usize)> = self
+                .conn
+                .query_row(
+                    "SELECT plan_sha,cursor FROM sessions WHERE day=?1",
+                    [&d],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((plan, count)) = old {
+                ensure!(
+                    plan == context.plan_sha256()? && context.len() >= count,
+                    "changed known context Plan"
+                );
+                for index in 0..count {
+                    let old:(String,String,String)=self.conn.query_row("SELECT id,values_sha,payload_sha FROM inputs WHERE day=?1 AND slot_index=?2",params![d,index],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+                    let e = context.entry(index)?;
+                    ensure!(
+                        old == (
+                            e.id.clone(),
+                            e.values_sha256.clone(),
+                            digest(e.payload.as_bytes())
+                        ),
+                        "known context prefix changed"
+                    );
+                }
+            }
+        }
         let key = date.to_string();
         let plan = day.plan_sha256()?;
         let calendar = digest(&serde_json::to_vec(expected_sessions)?);
@@ -446,14 +476,10 @@ impl Journal {
             tx.execute("UPDATE meta SET revision=revision+1 WHERE id=1", [])?;
             self.poisoned = true;
             #[cfg(test)]
-            if self.crash_at == Some("before_commit") {
-                panic!("synthetic process loss before commit");
-            }
+            test_fault(self.crash_at, "before_commit", cursor);
             tx.commit()?;
             #[cfg(test)]
-            if self.crash_at == Some("after_commit") {
-                panic!("synthetic lost reply after commit");
-            }
+            test_fault(self.crash_at, "after_commit", cursor);
             self.poisoned = false;
             self.revision += 1;
             cursor += 1;
@@ -461,10 +487,9 @@ impl Journal {
             model = staged;
         }
         let sealed = if day.is_sealed() {
-            ensure!(
-                model.as_ref().map_or(true, ReferenceSession::complete),
-                "EOD reference position/grid unresolved"
-            );
+            if !model.as_ref().map_or(true, ReferenceSession::complete) {
+                return Err(ModelPolicyWait("EOD model unresolved; no fabricated flatten").into());
+            }
             self.conn
                 .execute("UPDATE sessions SET sealed=1 WHERE day=?1", [&key])?;
             true
@@ -489,9 +514,52 @@ impl Journal {
         )?;
         Ok(serde_json::from_str(&raw)?)
     }
+    pub fn latest_day(&self) -> Result<Option<(chrono::NaiveDate, bool)>> {
+        let row: Option<(String, bool)> = self
+            .conn
+            .query_row(
+                "SELECT day,sealed FROM sessions ORDER BY day DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(d, s)| Ok((d.parse()?, s))).transpose()
+    }
+    pub fn contains_day(&self, day: chrono::NaiveDate) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE day=?1",
+            [day.to_string()],
+            |r| r.get::<_, usize>(0),
+        )? == 1)
+    }
+    pub fn block(&mut self) -> Result<()> {
+        self.poisoned = true;
+        self.conn.execute(
+            "UPDATE meta SET hold='READER_BINDING_BLOCKED' WHERE id=1",
+            [],
+        )?;
+        Ok(())
+    }
 }
 fn checkpoint(model: &Option<ReferenceSession>) -> Result<Option<Vec<u8>>> {
     model.as_ref().map(ReferenceSession::checkpoint).transpose()
+}
+#[cfg(test)]
+fn test_fault(selected: Option<&str>, stage: &str, cursor: usize) {
+    if selected != Some(stage) {
+        return;
+    }
+    if let Ok(path) = std::env::var("FINAM_CONSUMER_CRASH_READY") {
+        if cursor != 2 {
+            return;
+        }
+        std::fs::write(path, stage).unwrap();
+        loop {
+            std::thread::park_timeout(Duration::from_secs(1));
+        }
+    } else {
+        panic!("synthetic transaction boundary {stage}");
+    }
 }
 fn state(model: &Option<ReferenceSession>) -> Result<Value> {
     model.as_ref().map_or_else(

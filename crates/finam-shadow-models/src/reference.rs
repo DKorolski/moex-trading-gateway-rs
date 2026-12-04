@@ -8,6 +8,16 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 pub const PROFILE_SHA256: &str = "df266b75c97f1784891f38f8bdcd5f5133daf335f79acf73db00179b61166026";
+/// Not data corruption: the unchanged kernel requires an exact next-slot price.
+/// Keep the checkpoint/pending action intact until a separate model policy exists.
+#[derive(Debug)]
+pub struct ModelPolicyWait(pub &'static str);
+impl std::fmt::Display for ModelPolicyWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MODEL_POLICY_WAIT: {}", self.0)
+    }
+}
+impl std::error::Error for ModelPolicyWait {}
 pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -166,10 +176,16 @@ impl ReferenceSession {
                 imoexf::validate_bars(std::slice::from_ref(&bar))?;
                 staged.step_frozen(&bar)?;
             }
-            Input::ConfirmedEmpty { .. } => ensure!(
-                staged.position.is_none() && staged.pending.is_none(),
-                "EMPTY_EXECUTION_SLOT: no invented price/flatten; reference binding holds"
-            ),
+            Input::ConfirmedEmpty { .. } => {
+                if staged.pending.is_some() {
+                    return Err(ModelPolicyWait(
+                        "confirmed-empty scheduled execution slot; no price, no retiming or fill",
+                    )
+                    .into());
+                }
+                // An open position is not corruption. No trade/bar exists, so
+                // no kernel step, bars-held increment, stop or virtual fill.
+            }
         }
         self.engine = staged;
         self.inputs.push(input);
@@ -347,5 +363,33 @@ mod tests {
             })
             .is_err());
         assert_eq!(s.checkpoint().unwrap(), checkpoint);
+    }
+    #[test]
+    fn empty_with_position_and_no_pending_is_no_trade_not_corruption() {
+        let mut s = session();
+        let start = s.day.and_hms_opt(7, 0, 0).unwrap();
+        for index in 0..2 {
+            s.observe(Input::Bar {
+                bar: ReferenceBar {
+                    ts_local: start + Duration::minutes(index * 10),
+                    open: 100.1,
+                    high: 100.1,
+                    low: 100.1,
+                    close: 100.1,
+                    volume: 1.,
+                },
+            })
+            .unwrap();
+        }
+        assert!(s.engine.position.is_some() && s.engine.pending.is_none());
+        let before = serde_json::to_value(&s.engine).unwrap();
+        s.observe(Input::ConfirmedEmpty {
+            label: start + Duration::minutes(20),
+        })
+        .unwrap();
+        assert_eq!(before, serde_json::to_value(&s.engine).unwrap());
+        assert_eq!(s.inputs.len(), 3);
+        s = ReferenceSession::restore(&s.checkpoint().unwrap()).unwrap();
+        assert_eq!(before, serde_json::to_value(&s.engine).unwrap());
     }
 }

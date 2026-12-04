@@ -1,0 +1,34 @@
+# SOURCE PROPOSAL ONLY. Not installed/enabled. Separate release/deployment required.
+[Unit]
+Description=Independent FINAM IMOEXF reference-only shadow consumer
+After=network.target
+
+[Service]
+Type=simple
+User=finam-imoexf-reference
+Group=finam-imoexf-reference
+UMask=0077
+ExecStart=/opt/finam-imoexf-reference-v1/finam-shadow-consumer run /etc/finam-imoexf-reference-v1/config.json
+Restart=no
+KillSignal=SIGINT
+KillMode=control-group
+TimeoutStopSec=15
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/finam-imoexf-reference-v1
+ReadOnlyPaths=/etc/finam-imoexf-reference-v1
+InaccessiblePaths=/etc/finam-md-continuous-v1 /var/lib/finam-md-continuous-v1
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=256M
+CPUQuota=25%
+TasksMax=32
+LimitNOFILE=128
+LogNamespace=finam-imoexf-reference-v1
+StandardOutput=journal
+StandardError=journal

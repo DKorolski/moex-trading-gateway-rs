@@ -1,71 +1,82 @@
-IMOEXF independent reference consumer — внутренняя итерация 1
-Дата: 04.12.2026. Base: 1297708a. НЕ operational consumer и НЕ итоговый SOURCE REVIEW.
+IMOEXF independent reference-only consumer V1 — SOURCE REVIEW CANDIDATE
+04.12.2026. Base1297708a, internal milestone e64ca0ee. Не deployment/activation.
 
-Назначение
-Локальная библиотека проверки canonical DTO и независимого durable reference state.
-Нет CLI/service/Redis reader, сети, ACK, записи в canonical namespace и dispatch ордеров.
-Подключение этой библиотеки к работающему continuous-v1 не выполнено и не разрешено.
+Scope
+Самостоятельный read-only Redis reader, reference runtime/CLI, свой SQLite
+checkpoint. Нет FINAM API/WS, writer/CAS, USDRUBF/RI, timing shadow или orders.
+Рабочий MD9b0fd7d4 не изменён. Receipt disabled поддерживается; receipt keys не читаются.
 
-Реализовано
-1. Проверка descriptor/start nonce, exact Plan, strict JSON, slot/proof/hash,
-   последовательности, retained prefix/frontier и EOD. DayExport — недоверенный DTO.
-   Успешная проверка доказывает внутреннюю согласованность, НЕ происхождение от
-   live Redis, AOF durability или actual delivery. Нужен будущий network binding.
-2. В Plan из 102 слотов 06:50 считается preopen/context только при auction в
-   принятом calendar. 07:00–23:40 дают 101 regular шаг неизменённому IMOEXF kernel.
-   Выходные — profile context-only. Неизвестная сетка не подгоняется под модель.
-3. Weekday-only и DSVD-aware выбирают свои две предыдущие разрешённые сессии из
-   независимого expected-session calendar; наличие строк не определяет календарь.
-   Только sealed EOD может стать anchor. Missing latest => локальный CONTEXT_HOLD,
-   без fallback на более старую доступную сессию. Отменённые дни нельзя включать
-   в expected-session calendar. Он фиксируется на текущую модельную сессию.
-4. SQLite synchronous=FULL, отдельный journal на binding/profile, single writer.
-   Input identity, disposition, cursor, dedup, checkpoint и marks коммитятся вместе.
-   Reopen проверяет cursor/state и воспроизводит checkpoint через прежний kernel.
-   Каждый START получает fresh durable generation с фактическим временем.
-5. Все вычисления reference_counterfactual; LIVE и order emission всегда false.
-   Historical catch-up не получает торговый LIVE credit даже при быстром replay.
-   Отдельной timing-ветки нет; нельзя превращать reference state в timing state.
-6. Ошибка входа/префикса переводит binding в typed terminal BindingError и durable
-   blocked latch. При отказе записи latch текущая instance остаётся poisoned.
-   Никакого автоматического сброса/re-init. Ошибка consumer не меняет MD gateway.
-7. Confirmed-empty сохраняет учёт Plan, но не выдумывает OHLC. Пока reference flat
-   и без pending — слот учтён без kernel step. При открытой/pending позиции — local
-   EMPTY_EXECUTION_SLOT HOLD, без синтетической цены или flatten. Это ограничение
-   текущего foundation; отдельную политику для такого случая ещё нужно согласовать.
+Canonical binding
+Exact descriptor/start nonce, Plan, strict JSON, slot/proof/hash, порядок,
+retained prefix/frontier и EOD. XRANGE COUNT8, до144 слотов/16MiB на день,
+bracketed atomic identity/frontier/latest-tail witnesses до и после чтения.
+Append во время чтения => WAIT_SNAPSHOT/retry. Подмена identity/известного
+prefix/frontier/proof => blocked consumer, без repair. Out-of-day tail
+проверяется против своего Plan. Cursor следует Plan, не receipt arrival order.
+
+Plan adapter и численная модель
+06:50 preopen/context только при auction в source Calendar; regular07:00–23:40
+дают101 slots. Неизвестная сетка не подгоняется. Выходные — context-only.
+Weekday-only/DSVD-aware используют отдельные journals и выбирают две предыдущие
+eligible EOD сессии из независимого согласованного expected-session calendar.
+Missing latest/EOD -> WAIT_CONTEXT, без fallback на старые доступные строки.
+Сегодняшние пропущенные реальные slots восстанавливаются как reference, не LIVE.
+Численные kernels/profiles прежние. Новый adapter отдельно сравнивается с прежним
+Store+NumericalSession на идентичных OHLC/state/trades. Legacy ALOR comparator —
+дополнительная regression, не доказательство нового reader.
+
+Confirmed-empty
+- Валидный accounting slot, не corruption и не синтетическая свеча.
+- Flat или открытая позиция БЕЗ pending: учесть слот без kernel step, изменения
+  bars-held/индикаторов или fill/stop по отсутствующей цене.
+- Pending exact next-slot execution: WAIT_MODEL_POLICY. Checkpoint/pending
+  сохраняются; нет terminal corruption latch, retiming, виртуальной цены.
+  Kernel apply требует exact scheduled timestamp. До отдельного решения о
+  численной семантике эта reference модель не идёт дальше такого слота.
+  Gateway/другой consumer работают независимо.
+- EOD с unresolved model не объявляется model-complete и не скрывает позицию.
+
+Durability/lifecycle
+SQLite FULL/DELETE, owner700 dir/owner600 DB, writer flock. Input identity,
+disposition, cursor, dedup, checkpoint и marks коммитятся вместе. Reopen
+проверяет cursor/state и causal replay. Каждый START fresh durable generation.
+SIGINT/SIGTERM штатно останавливают reader. Redis loss/timeout => WAIT_REDIS,
+reconnect без terminal latch. Integrity/security => durable consumer blocked,
+exit70, Restart=no; run не делает init/reseed/ACK/reset.
+Все state/trades counterfactual, LIVE=false, orders=false, включая быстрый catch-up.
+REFERENCE_CAUGHT_UP_TO_RETAINED не означает fresh/timely LIVE; source close и poll
+timestamps показываются раздельно. Timing branch CLOSED, LIVE2s не изменялся.
+
+Operational proposal
+deploy/finam-shadow-consumer/reference-v1: service, bounded journald, pure ACL
+generator. Только proposal. В production нужен отдельный Unix user, не MD writer.
+DB growth ограничен max_db_bytes со STOP, без auto trim. Exact calendar/model/
+binding hashes в owner600 config, Redis URL — отдельный owner600 file.
+Fixture UID999/GID996 относится только к isolated tests, не к production consumer.
+Redis ACL не ограничивает SELECT номером DB: DB15 pin проверяется в reader.
+Ни test, ни runtime не обращаются к DB0.
 
 Проверки
 cargo test -p finam-shadow-consumer --locked --offline
 cargo clippy -p finam-shadow-consumer --all-targets --locked --offline -- -D warnings
 cargo test --manifest-path crates/finam-shadow-models/Cargo.toml --locked --offline
 python3 -B scripts/finam_shadow_consumer_foundation_verify.py
+Redis tests ignored по умолчанию: только собственный disposable Redis и
+FINAM_CONSUMER_TEST_REDIS_URL / FINAM_CONSUMER_TEST_BINARY. Не рабочий Redis:
+fixture helper запрещает6397. Проверяются NOPERM для корректных write-команд,
+foreign key denial, receipt-off, concurrent append, reconnect, STOP, CLI restart,
+canonical->model parity. SIGKILL до/после SQLite commit проверяет exactly-once
+virtual entry, checkpoint/cursor и повторную доставку без повторов.
 
-Provenance pure validation mirrors
-contract/calendar.rs <- MD src/m10/calendar.rs, тот же Plan/calendar validation.
-contract/slot.rs <- MD src/m10/slot.rs, те же aggregation/proof validation predicates.
-contract/session.rs <- только Eod/Session DTO + validation из MD src/m10/store.rs.
-strict.rs <- MD src/protocol/strict.rs (duplicate JSON keys).
-Изменены пути импортов, видимость id/fingerprint и преобразование публичного Record
-через public protocol::check; ни Store, CAS, Lua, writer, ни network не копировались.
-validation_pins.json фиксирует неизменность ВСЕХ MD Rust sources и численных kernels.
-Mirror — временная независимая read-only projection, не новая authority для канона.
+Validation mirrors (source1297708a)
+contract/calendar.rs <- MD m10/calendar.rs; slot.rs <- MD m10/slot.rs.
+contract/session.rs <- только Eod/Session DTO+validation из MD m10/store.rs.
+strict.rs <- MD protocol/strict.rs. Изменены imports/видимость id/fingerprint и
+конверсия public Record через protocol::check. Store/CAS/Lua/writer не копируются.
+48 pins всех MD Rust sources и numerical kernels/profiles подтверждают invariants.
 
-Что остаётся во второй внутренней итерации WP2
-- Настоящий read-only Redis reader: exact dataset identity, coherent paged range,
-  стабильность Plan/frontier на границах чтения, bounded polling/STOP и rebind guards.
-- Самостоятельный runtime/config/ACL/service proposal без права записи в MD.
-- Реальная привязка model context archive: dataset начался 03.12, прежней истории
-  может не хватать; история не превращается в observed/live evidence.
-- Loopback/disposable Redis tests: writer ACL denial, reconnect, delayed/missing/
-  reordered data, actual START generation, STOP и crash/reply loss процесса.
-- Проверка facade на тех же ALOR reference traces через новый adapter, не только
-  прежний fixture executable. Прежние численные kernels и profiles не меняются.
-- Capacity/retention consumer DB и manifest итогового одного SOURCE REVIEW WP2.
-Не выдавать foundation tests за доказательство фактической доставки consumers.
-
-WP1 отдельно
-Exact Linux release собирается из чистого принятого 1297708a, а не этого worktree.
-Локальная ARM->amd64 эмуляция не заменяет native qualification. Нужны отдельно
-разрешённые native Redis7.0.15 concurrent 3-lane + long-Plan latency/AOF/STOP gates.
-До release/deployment acceptance receipt остаётся disabled. LIVE budget 2s,
-recovery600s, Restart=no, maintenance/models/orders/DB0 CLOSED сохраняются.
+Ограничения
+WP2 — SOURCE candidate, не release/deployment. Фактические model sessions/parity
+наблюдения ещё не проводились. Нужна достаточная retained EOD история до первого
+model day и согласованный future calendar. Pending-empty policy wait указан явно.
+Maintenance, orders, timing и universal framework вне scope.

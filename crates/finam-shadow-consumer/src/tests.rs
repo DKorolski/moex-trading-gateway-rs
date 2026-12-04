@@ -22,6 +22,196 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+#[path = "tests/redis.rs"]
+mod redis_tests;
+
+/// Independent old frozen-context/NumericalSession path on exactly the projected
+/// rows. Fixture clocks remain synthetic; no production LIVE evidence is made.
+fn legacy_numerical_oracle(raw: &DayExport) -> serde_json::Value {
+    legacy_numerical_trace(raw).pop().unwrap()
+}
+fn legacy_numerical_trace(raw: &DayExport) -> Vec<serde_json::Value> {
+    use finam_shadow_models::{
+        context::{self, Barrier, Receipt, Store},
+        session::{Config, NumericalSession},
+        BarEvent, DataOrigin,
+    };
+    let profile: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../finam-shadow-models/profiles/imoexf.json"
+    ))
+    .unwrap();
+    let config: Config = serde_json::from_value(profile["config"].clone()).unwrap();
+    let id = context::Identity {
+        profile: context::Profile::ImoexfReaction07,
+        symbol: "IMOEXF".into(),
+        model_config_sha256: config.fingerprint().unwrap(),
+        receipt_stream: "explicit-synthetic-comparison".into(),
+        policy: context::Policy::WeekdayOnly,
+        excluded_dates: Default::default(),
+    };
+    let mut store = Store::new(id.clone()).unwrap();
+    let mut sequence = 0;
+    for day in contexts() {
+        for i in 1..day.len() {
+            if let finam_shadow_models::reference::Input::Bar { bar } = day.model_input(i).unwrap()
+            {
+                sequence += 1;
+                let ts = (bar.ts_local - Duration::hours(3)).and_utc().timestamp();
+                let event = BarEvent {
+                    symbol: "IMOEXF".into(),
+                    close_time_utc: ts,
+                    o: bar.open,
+                    h: bar.high,
+                    l: bar.low,
+                    close: bar.close,
+                    v: bar.volume,
+                    origin: DataOrigin::History,
+                };
+                store
+                    .ingest(
+                        Receipt {
+                            sequence,
+                            source_id: format!("synthetic-context-{sequence}"),
+                            bar: event,
+                            received_at_utc: Some(ts + 600),
+                            durable_at_utc: Some(ts + 600),
+                        },
+                        ts + 600,
+                    )
+                    .unwrap();
+            }
+        }
+    }
+    let cutoff = id.cutoff(target());
+    let barrier = Barrier {
+        receipt_stream: id.receipt_stream.clone(),
+        through_utc: cutoff,
+        last_sequence: sequence,
+        ingress_sha256: store.ingress_sha256().unwrap(),
+        attested_at_utc: cutoff,
+    };
+    store.freeze(target(), cutoff, &barrier).unwrap();
+    let mut model = NumericalSession::new(&store, target(), config).unwrap();
+    let verified = VerifiedDay::validate(&binding().0, raw.clone()).unwrap();
+    let mut trace = vec![];
+    for i in 1..verified.len() {
+        if let finam_shadow_models::reference::Input::Bar { bar } = verified.model_input(i).unwrap()
+        {
+            let ts = (bar.ts_local - Duration::hours(3)).and_utc().timestamp();
+            model
+                .observe(
+                    BarEvent {
+                        symbol: "IMOEXF".into(),
+                        close_time_utc: ts,
+                        o: bar.open,
+                        h: bar.high,
+                        l: bar.low,
+                        close: bar.close,
+                        v: bar.volume,
+                        origin: DataOrigin::Replay,
+                    },
+                    ts + 600,
+                )
+                .unwrap();
+            trace.push(model.state().unwrap()["model"]["state"].clone());
+        }
+    }
+    model.complete().unwrap();
+    trace
+}
+
+#[test]
+fn canonical_plan_adapter_matches_old_numerical_state_and_trades_on_same_rows() {
+    let prices: Vec<_> = (0..102)
+        .map(|i| {
+            if i < 12 {
+                "100.5"
+            } else if i < 25 {
+                "99.5"
+            } else {
+                "100"
+            }
+        })
+        .collect();
+    let raw = export_prices(target(), 102, true, None, Some(&prices));
+    let trace = legacy_numerical_trace(&raw);
+    let dir = Directory::new();
+    let mut journal = Journal::create(&dir.state(), identity(Profile::WeekdayOnly)).unwrap();
+    journal.start().unwrap();
+    let contexts = contexts();
+    for count in 2..=102 {
+        let mut prefix = raw.clone();
+        prefix.slots.truncate(count);
+        if count < 102 {
+            prefix.sessions.truncate(1);
+        }
+        prefix.latest_m10_tail = prefix.slots.last().cloned();
+        let mut marker: serde_json::Value =
+            serde_json::from_str(prefix.frontier.as_ref().unwrap()).unwrap();
+        let mut chain = digest(b"finam.md.m10-prefix.v1");
+        for e in &prefix.slots {
+            chain = digest(
+                &serde_json::to_vec(&(
+                    &chain,
+                    &e.id,
+                    &e.values_sha256,
+                    digest(e.payload.as_bytes()),
+                ))
+                .unwrap(),
+            );
+        }
+        marker["count"] = json!(count);
+        marker["chain"] = json!(chain);
+        marker["tail"] = json!(prefix.slots.last().unwrap().id);
+        prefix.frontier = Some(marker.to_string());
+        journal
+            .consume_export(prefix, &expected(), &contexts)
+            .unwrap();
+        assert_eq!(
+            journal.session_state(target()).unwrap()["model"],
+            trace[count - 2],
+            "canonical model transition={}",
+            count - 2
+        );
+    }
+    let state = journal.session_state(target()).unwrap();
+    assert_eq!(state["model"], *trace.last().unwrap());
+    assert!(!state["model"]["trades"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn empty_pending_is_policy_wait_not_durable_corruption_or_retimed_fill() {
+    let dir = Directory::new();
+    let id = identity(Profile::WeekdayOnly);
+    let mut journal = Journal::create(&dir.state(), id.clone()).unwrap();
+    journal.start().unwrap();
+    let prices = ["100.5"; 4];
+    let raw = export_prices(target(), 4, false, Some(2), Some(&prices));
+    let error = journal
+        .consume_export(raw, &expected(), &contexts())
+        .unwrap_err();
+    assert!(error
+        .downcast_ref::<finam_shadow_models::reference::ModelPolicyWait>()
+        .is_some());
+    let before = journal.session_state(target()).unwrap();
+    assert!(!before["model"]["pending"].is_null());
+    assert!(before["model"]["events"].as_array().unwrap().is_empty());
+    drop(journal);
+    let mut reopened = Journal::open(&dir.state(), id).unwrap();
+    reopened.start().unwrap();
+    let error = reopened
+        .consume_export(
+            export_prices(target(), 4, false, Some(2), Some(&prices)),
+            &expected(),
+            &[],
+        )
+        .unwrap_err();
+    assert!(error
+        .downcast_ref::<finam_shadow_models::reference::ModelPolicyWait>()
+        .is_some());
+    assert_eq!(reopened.session_state(target()).unwrap(), before);
+}
+
 fn date(s: &str) -> NaiveDate {
     s.parse().unwrap()
 }
@@ -53,6 +243,15 @@ fn entry(session: Session) -> Entry {
     }
 }
 fn export(day: NaiveDate, count: usize, sealed: bool, empty: Option<usize>) -> DayExport {
+    export_prices(day, count, sealed, empty, None)
+}
+fn export_prices(
+    day: NaiveDate,
+    count: usize,
+    sealed: bool,
+    empty: Option<usize>,
+    prices: Option<&[&str]>,
+) -> DayExport {
     let (b, descriptor) = binding();
     let instrument = ShadowInstrument::Imoexf;
     let received = dt(ms(day, 6, 40));
@@ -82,11 +281,17 @@ fn export(day: NaiveDate, count: usize, sealed: bool, empty: Option<usize>) -> D
     assert_eq!(plan.labels.len(), 102);
     let mut slots = vec![];
     for (index, label) in plan.labels.iter().take(count).enumerate() {
+        let price = prices.and_then(|p| p.get(index).copied()).unwrap_or("100");
+        let (high, low) = if prices.is_some() {
+            (price, price)
+        } else {
+            ("102", "98")
+        };
         let bars = if empty == Some(index) {
             vec![]
         } else {
             vec![
-                json!({"timestamp":dt(*label+60000).to_rfc3339(),"open":{"value":"100"},"high":{"value":"102"},"low":{"value":"98"},"close":{"value":"100"},"volume":{"value":"1"}}),
+                json!({"timestamp":dt(*label+60000).to_rfc3339(),"open":{"value":price},"high":{"value":high},"low":{"value":low},"close":{"value":price},"volume":{"value":"1"}}),
             ]
         };
         let body = json!({"symbol":instrument.venue_symbol(),"bars":bars}).to_string();
@@ -479,4 +684,82 @@ fn identity_rebind_and_nonprivate_state_are_rejected_without_reset() {
     assert!(Journal::create(&dir.state(), id.clone()).is_err());
     std::fs::set_permissions(dir.state(), std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(Journal::open(&dir.state(), id).is_err());
+}
+
+#[test]
+#[ignore = "owned child process helper only"]
+fn consumer_sqlite_crash_child() {
+    let path = PathBuf::from(std::env::var("FINAM_CONSUMER_CRASH_DB").unwrap());
+    let stage = std::env::var("FINAM_CONSUMER_CRASH_STAGE").unwrap();
+    let mut journal = Journal::create(&path, identity(Profile::WeekdayOnly)).unwrap();
+    journal.start().unwrap();
+    journal.crash_at = Some(if stage == "before_commit" {
+        "before_commit"
+    } else {
+        "after_commit"
+    });
+    let prices = ["100.5"; 4];
+    journal
+        .consume_export(
+            export_prices(target(), 4, false, None, Some(&prices)),
+            &expected(),
+            &contexts(),
+        )
+        .unwrap();
+    panic!("child must pause at exact SQLite boundary");
+}
+
+#[test]
+fn actual_sigkill_sqlite_boundaries_preserve_pending_fill_and_dedup() {
+    use std::os::unix::process::ExitStatusExt;
+    for stage in ["before_commit", "after_commit"] {
+        let dir = Directory::new();
+        let ready = dir.0.join("ready");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["tests::consumer_sqlite_crash_child", "--exact", "--ignored"])
+            .env("FINAM_CONSUMER_CRASH_DB", dir.state())
+            .env("FINAM_CONSUMER_CRASH_STAGE", stage)
+            .env("FINAM_CONSUMER_CRASH_READY", &ready)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(std::time::Instant::now() < deadline);
+            assert!(child.try_wait().unwrap().is_none());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        child.kill().unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(9));
+        let mut reopened = Journal::open(&dir.state(), identity(Profile::WeekdayOnly)).unwrap();
+        reopened.start().unwrap();
+        let prices = ["100.5"; 4];
+        let raw = export_prices(target(), 4, false, None, Some(&prices));
+        let result = reopened
+            .consume_export(raw.clone(), &expected(), &contexts())
+            .unwrap();
+        assert_eq!(
+            result.already_committed,
+            if stage == "after_commit" { 3 } else { 2 }
+        );
+        assert_eq!(
+            reopened
+                .consume_export(raw, &expected(), &contexts())
+                .unwrap()
+                .committed,
+            0
+        );
+        let after = reopened.session_state(target()).unwrap();
+        assert_eq!(after["regular_slots_accounted"], 3);
+        assert_eq!(
+            after["model"]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|v| v["role"] == "entry")
+                .count(),
+            1
+        );
+    }
 }
