@@ -47,6 +47,8 @@ pub struct Reader {
     binding: Binding,
     connection: Option<MultiplexedConnection>,
     pub successful_connections: u64,
+    #[cfg(test)]
+    pub(crate) day_reads: Vec<NaiveDate>,
 }
 impl Reader {
     pub fn new(url: String, binding: Binding) -> anyhow::Result<Self> {
@@ -64,6 +66,8 @@ impl Reader {
             binding,
             connection: None,
             successful_connections: 0,
+            #[cfg(test)]
+            day_reads: vec![],
         })
     }
     async fn connect(&mut self) -> Result<()> {
@@ -80,6 +84,10 @@ impl Reader {
             self.successful_connections += 1;
         }
         Ok(())
+    }
+    pub async fn connection_generation(&mut self) -> Result<u64> {
+        self.connect().await?;
+        Ok(self.successful_connections)
     }
     async fn query<T: FromRedisValue>(&mut self, cmd: redis::Cmd) -> Result<T> {
         self.connect().await?;
@@ -181,6 +189,8 @@ impl Reader {
         Ok(rows)
     }
     pub async fn day(&mut self, day: NaiveDate) -> Result<DayExport> {
+        #[cfg(test)]
+        self.day_reads.push(day);
         let day_ms = (day.and_hms_opt(0, 0, 0).ok_or(ReadError::Corrupt("day"))?
             - Duration::hours(3))
         .and_utc()
@@ -245,6 +255,9 @@ impl Reader {
             return Err(ReadError::Changed);
         }
         if sessions.is_empty() {
+            if !slots.is_empty() {
+                return Err(ReadError::Corrupt("canonical_rows_without_plan"));
+            }
             return Err(ReadError::WaitingPlan);
         }
         let raw = DayExport {

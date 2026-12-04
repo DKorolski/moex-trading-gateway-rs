@@ -135,6 +135,15 @@ pub struct VerifiedDay {
     eod: Option<Eod>,
     fingerprint: String,
 }
+/// Immutable identity of a *sealed* retained day, including exact wire bytes
+/// of Plan, every slot and EOD. Excludes changing global/latest-day witnesses.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DayAuthority {
+    pub day: NaiveDate,
+    pub plan_sha256: String,
+    pub canonical_sha256: String,
+}
 impl VerifiedDay {
     pub fn validate(binding: &Binding, raw: DayExport) -> Result<Self> {
         binding.validate()?;
@@ -269,6 +278,14 @@ impl VerifiedDay {
     }
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
+    }
+    pub fn sealed_authority(&self) -> Result<DayAuthority> {
+        ensure!(self.is_sealed(), "accepted EOD missing");
+        Ok(DayAuthority {
+            day: self.day()?,
+            plan_sha256: self.plan_sha256()?,
+            canonical_sha256: self.fingerprint.clone(),
+        })
     }
     pub fn binding(&self) -> &Binding {
         &self.binding

@@ -1,0 +1,26 @@
+{
+  "fixture_sha256": "dde51d0dd9dddd314807bf71e366475fa68ba354eed8085b58128ea3b2b53c16",
+  "cases": [
+    {
+      "case": "native-9b-exact-prefix",
+      "source_file": "canonical-before.json",
+      "source_sha256": "f1ecb81c799115b74392a25fc2726be64fd051c963aca88f8773a48c17b45c8c",
+      "original_namespace": "finam_md_v1:continuous-fixture-old-new-compatibility",
+      "origin": "Exact 9b fixture driver canonical-before",
+      "canonical_payloads_modified": false,
+      "wrapper": "Dataset/started/namespace supplied ONLY by owned test Redis; not a historical auth/durability receipt"
+    },
+    {
+      "case": "retained-terminal-qualified-by-9b-and-129",
+      "source_file": "original-r1-redis-snapshot.json",
+      "source_sha256": "c3ebda34ccb18e85be30137da889a732a4772e65d6a6d55fef3ec426aeae4dee",
+      "original_namespace": "finam_md_v1:md-gateway-overnight-20261130-r1",
+      "origin": "Original bb6 overnight raw canonical retained verbatim in ACCEPTED 9b/129 Linux qualification; not claimed as newly produced by 9b",
+      "canonical_payloads_modified": false,
+      "wrapper": "Dataset/started/namespace supplied ONLY by owned test Redis; not a historical auth/durability receipt"
+    }
+  ],
+  "control": "Independent Python Decimal M1 aggregation; never calls VerifiedDay.model_input",
+  "production_calls": 0,
+  "live_credit": false
+}

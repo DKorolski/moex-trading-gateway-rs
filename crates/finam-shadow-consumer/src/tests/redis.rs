@@ -160,6 +160,302 @@ impl Fixture {
             .await
             .unwrap();
     }
+    /// Fault injection only in this owned fixture. Keep other days and restore
+    /// both streams atomically, permitting a *valid* conflicting old snapshot.
+    async fn replace_day(&mut self, day: NaiveDate, replacement: DayExport) {
+        let root = self.root();
+        let start = ms(day, 0, 0);
+        let end = start + 86400000;
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        for (suffix, new) in [
+            ("sessions", replacement.sessions),
+            ("m10", replacement.slots),
+        ] {
+            let key = format!("{root}:imoexf:{suffix}");
+            let rows: Vec<(String, Vec<String>)> = redis::cmd("XRANGE")
+                .arg(&key)
+                .arg("-")
+                .arg("+")
+                .query_async(&mut self.admin)
+                .await
+                .unwrap();
+            let mut entries: Vec<Entry> = rows
+                .into_iter()
+                .filter_map(|(id, f)| {
+                    let t: i64 = id.split('-').next().unwrap().parse().unwrap();
+                    if start <= t && t < end {
+                        None
+                    } else {
+                        let fields: std::collections::BTreeMap<_, _> = f
+                            .chunks_exact(2)
+                            .map(|p| (p[0].clone(), p[1].clone()))
+                            .collect();
+                        Some(Entry {
+                            id,
+                            values_sha256: fields["values_sha256"].clone(),
+                            payload: fields["payload"].clone(),
+                        })
+                    }
+                })
+                .collect();
+            entries.extend(new);
+            entries.sort_by_key(|e| {
+                let mut p = e.id.split('-');
+                (
+                    p.next().unwrap().parse::<i64>().unwrap(),
+                    p.next().unwrap().parse::<i64>().unwrap(),
+                )
+            });
+            pipe.cmd("DEL").arg(&key).ignore();
+            for e in entries {
+                pipe.cmd("XADD")
+                    .arg(&key)
+                    .arg(e.id)
+                    .arg("values_sha256")
+                    .arg(e.values_sha256)
+                    .arg("payload")
+                    .arg(e.payload)
+                    .ignore();
+            }
+        }
+        let _: () = pipe.query_async(&mut self.admin).await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "owned disposable Redis only"]
+async fn redis_restart_rejects_changed_missing_context_and_eod_before_model_resume() {
+    for fault in 0..4 {
+        let mut f = Fixture::new().await;
+        for d in [date("2026-11-27"), date("2026-11-30")] {
+            f.seed(export(d, 102, true, None)).await;
+        }
+        f.seed(export(target(), 3, false, None)).await;
+        let dir = Directory::new();
+        let c = f.config(&dir);
+        let mut journal = Journal::create(&dir.state(), c.identity.clone()).unwrap();
+        journal.start().unwrap();
+        let mut reader = Reader::new(f.reader_url.clone(), f.binding.clone()).unwrap();
+        runtime::tick(&c, &mut reader, &mut journal, target())
+            .await
+            .unwrap();
+        let before = journal.session_state(target()).unwrap();
+        drop(journal);
+        let previous = date("2026-11-30");
+        let session_key = format!("{}:imoexf:sessions", f.root());
+        match fault {
+            0 => {
+                let _: usize = redis::cmd("XDEL")
+                    .arg(&session_key)
+                    .arg(format!("{}-0", ms(previous, 0, 0)))
+                    .arg(format!("{}-1", ms(previous, 0, 0)))
+                    .query_async(&mut f.admin)
+                    .await
+                    .unwrap();
+            }
+            1 => {
+                let _: usize = redis::cmd("XDEL")
+                    .arg(&session_key)
+                    .arg(format!("{}-1", ms(previous, 0, 0)))
+                    .query_async(&mut f.admin)
+                    .await
+                    .unwrap();
+            }
+            2 => {
+                let prices = vec!["100.5"; 102];
+                f.replace_day(
+                    previous,
+                    export_prices(previous, 102, true, None, Some(&prices)),
+                )
+                .await;
+            }
+            _ => {
+                let mut replacement = export(previous, 102, true, None);
+                replacement.slots.clear();
+                f.replace_day(previous, replacement).await;
+            }
+        }
+        std::fs::write(&c.redis_secret_file, &f.reader_url).unwrap();
+        std::fs::set_permissions(&c.redis_secret_file, std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        let (_stop, rx) = tokio::sync::watch::channel(false);
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                runtime::run(c.clone(), rx)
+            )
+            .await
+            .unwrap()
+            .is_err(),
+            "fault={fault}"
+        );
+        assert!(Journal::open(&dir.state(), c.identity.clone()).is_err());
+        let db = rusqlite::Connection::open_with_flags(
+            dir.state(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let state: String = db
+            .query_row(
+                "SELECT state FROM sessions WHERE day=?1",
+                [target().to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&state).unwrap(),
+            before
+        );
+        drop(db);
+        f.cleanup().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "owned disposable Redis only"]
+async fn redis_known_sealed_eod_loss_is_not_wait_session_and_checks_are_bounded() {
+    let mut f = Fixture::new().await;
+    for d in [date("2026-11-27"), date("2026-11-30")] {
+        f.seed(export(d, 102, true, None)).await;
+    }
+    f.seed(export(target(), 3, false, None)).await;
+    let dir = Directory::new();
+    let c = f.config(&dir);
+    let mut journal = Journal::create(&dir.state(), c.identity.clone()).unwrap();
+    journal.start().unwrap();
+    let mut reader = Reader::new(f.reader_url.clone(), f.binding.clone()).unwrap();
+    runtime::tick(&c, &mut reader, &mut journal, target())
+        .await
+        .unwrap();
+    let n = reader.day_reads.len();
+    runtime::tick(&c, &mut reader, &mut journal, target())
+        .await
+        .unwrap();
+    assert_eq!(
+        &reader.day_reads[n..],
+        &[target()],
+        "no full-history or dependency replay on each poll"
+    );
+    f.seed(export(target(), 102, true, None)).await;
+    runtime::tick(&c, &mut reader, &mut journal, target())
+        .await
+        .unwrap();
+    let _: usize = redis::cmd("XDEL")
+        .arg(format!("{}:imoexf:sessions", f.root()))
+        .arg(format!("{}-1", ms(target(), 0, 0)))
+        .query_async(&mut f.admin)
+        .await
+        .unwrap();
+    assert!(runtime::tick(&c, &mut reader, &mut journal, target())
+        .await
+        .is_err());
+    drop(journal);
+    assert!(Journal::open(&dir.state(), c.identity).is_err());
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "owned disposable Redis only"]
+async fn redis_rows_without_plan_are_corruption_but_missing_future_plan_waits() {
+    let mut f = Fixture::new().await;
+    f.seed(export(target(), 3, false, None)).await;
+    let mut reader = Reader::new(f.reader_url.clone(), f.binding.clone()).unwrap();
+    assert!(matches!(
+        reader.day(target() + Duration::days(1)).await,
+        Err(ReadError::WaitingPlan)
+    ));
+    let _: usize = redis::cmd("XDEL")
+        .arg(format!("{}:imoexf:sessions", f.root()))
+        .arg(format!("{}-0", ms(target(), 0, 0)))
+        .query_async(&mut f.admin)
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.day(target()).await,
+        Err(ReadError::Corrupt("canonical_rows_without_plan"))
+    ));
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "owned disposable Redis only; original immutable captured wire, no broker"]
+async fn redis_exact_gateway_wire_matches_independent_m1_control_projection() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../fixtures/captured-wire-r1/wire.json")).unwrap();
+    let provenance: serde_json::Value = serde_json::from_str(include_str!(
+        "../../fixtures/captured-wire-r1/PROVENANCE.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        digest(include_bytes!("../../fixtures/captured-wire-r1/wire.json")),
+        provenance["fixture_sha256"]
+    );
+    for case in fixture["cases"].as_array().unwrap() {
+        let mut f = Fixture::new().await;
+        let decode = |key: &str| -> Vec<Entry> {
+            case[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| Entry {
+                    id: v[0].as_str().unwrap().into(),
+                    values_sha256: v[1]["values_sha256"].as_str().unwrap().into(),
+                    payload: v[1]["payload"].as_str().unwrap().into(),
+                })
+                .collect()
+        };
+        let slots = decode("slots");
+        f.seed(DayExport {
+            descriptor_payload: f.descriptor.clone(),
+            started: f.binding.nonce.clone(),
+            sessions: decode("sessions"),
+            latest_m10_tail: slots.last().cloned(),
+            slots,
+            frontier: Some(case["frontier"].as_str().unwrap().into()),
+        })
+        .await;
+        let day = crate::adapter::local(case["target_day_start_ms"].as_i64().unwrap())
+            .unwrap()
+            .date();
+        let mut reader = Reader::new(f.reader_url.clone(), f.binding.clone()).unwrap();
+        let raw = reader.day(day).await.unwrap();
+        let expected = case["expected"]["rows"].as_array().unwrap();
+        assert_eq!(raw.slots.len(), expected.len());
+        let projected = VerifiedDay::validate(&f.binding, raw.clone()).unwrap();
+        assert_eq!(
+            projected.is_sealed(),
+            case["expected"]["sealed"].as_bool().unwrap()
+        );
+        let mut regular = 0;
+        for (i, row) in expected.iter().enumerate() {
+            assert_eq!(raw.slots[i].id, row["id"]);
+            let original = case["slots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v[0] == row["id"])
+                .unwrap();
+            assert_eq!(raw.slots[i].payload, original[1]["payload"]);
+            assert_eq!(
+                serde_json::to_value(projected.model_input(i).unwrap()).unwrap(),
+                row["input"]
+            );
+            assert_eq!(
+                serde_json::to_value(projected.role(i, Profile::WeekdayOnly).unwrap()).unwrap(),
+                row["role"]
+            );
+            if row["role"] == "regular" {
+                regular += 1;
+            }
+        }
+        if expected.len() == 102 {
+            assert_eq!(regular, 101);
+            assert_eq!(expected[0]["role"], "preopen_context");
+            assert_eq!(expected.last().unwrap()["terminal"], true);
+        }
+        f.cleanup().await;
+    }
 }
 
 #[tokio::test]
@@ -356,9 +652,13 @@ async fn redis_real_reader_to_model_parity_and_conflicting_duplicate_rejected() 
     let result = journal.session_state(target()).unwrap();
     assert_eq!(result["model"], independent);
     assert!(!result["model"]["trades"].as_array().unwrap().is_empty());
+    let mut dependencies = vec![];
+    for d in [date("2026-11-27"), date("2026-11-30")] {
+        dependencies.push(VerifiedDay::validate(&f.binding, reader.day(d).await.unwrap()).unwrap());
+    }
     assert_eq!(
         journal
-            .consume_export(f.rebind(raw), &expected(), &[])
+            .consume_export(f.rebind(raw), &expected(), &dependencies)
             .unwrap()
             .committed,
         0

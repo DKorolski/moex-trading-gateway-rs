@@ -1,0 +1,49 @@
+04.12.2026 — bounded source R1 preparation, NOT deployment authority.
+
+Persisted context/EOD
+SQLite schema2 adds contexts and eod_authority to the existing sessions table.
+Each selected context pins day, Plan SHA and exact retained Plan/slots/EOD bytes
+fingerprint. Checkpoint previous/previous2 source hashes must match these pins.
+At restart, reconnect and completed-session transition, validate <=3 required days
+against actual read-only Redis BEFORE any further model step. No full remote
+history validation each poll. Previously accepted EOD cannot become missing/open.
+No public reset/migration/acknowledge command. R0 was not deployed: prototype DBs
+are not silently upgraded; a future accepted first deployment uses explicit init.
+
+Calendar extension procedure (consumer only)
+1. Prepare independent cleared expected_sessions including actual DSVD policy.
+2. Keep all dates through latest accepted model date byte-equivalent in order;
+   append only future sessions. Recompute calendar_sha256 over the complete list.
+3. Review exact config and authorize one planned consumer STOP/restart separately.
+   MD gateway, MD calendar policy, Redis, receipt flag and canonical data untouched.
+4. Reopen same consumer DB; a new START generation cannot retime existing inputs.
+   Source context/EOD authority must revalidate before model readiness.
+Insufficient future calendar coverage remains non-ready, not a license to guess
+sessions/fallback. Do not treat WAIT_SESSION as proof of adequate future coverage.
+Do not edit an accepted historical calendar to incorporate late context silently.
+
+Cost/capacity/logging
+Multi-session fixture measures 3 sessions/303 steps, SQLite size, reopen/start and
+10 same-day polls. This is local Linux/amd64 EMULATION, not native CPU sizing.
+Full historical causal replay runs on reopen/start; ordinary poll validates the
+current session plus aggregate dedup count, not every old numerical checkpoint.
+Global historical validation remains at restart. Required context reads are cached
+only per process/connection and invalidated on reconnect or source EOD transition.
+Log comparison excludes poll timestamp only; readiness/data/state changes and
+60-second heartbeat still log actual timestamps. No invented timestamps.
+SQLite max_db_bytes guard, no auto trim; bounded journald proposal unchanged.
+Native sizing, first_model_day, separate Unix identity and operational reader ACL
+are part of AFTER-SOURCE-ACCEPT consumer release/deployment; not applied now.
+
+Wire-contract control
+Exact native9b prefix + original gateway terminal/EOD snapshot retained in accepted
+9b/129 qualification are replayed into OWNED disposable Redis with synthetic
+dataset wrapper only. Source rows and times are verbatim; no historical LIVE
+evidence/auth receipt is minted. Original terminal producer was bb6, stated in
+PROVENANCE. Independent expected projection derives OHLCV from embedded M1 with
+Decimal, nominal OPEN timestamp UTC->MSK, auction role and Plan order/EOD.
+The earlier 101-state numerical parity test is retained, not reused as wire oracle.
+
+WP1 RELEASE ACCEPT1297708a / ELF7b199469... preserved; no new native/24h campaign.
+Working9b, production Redis/VPS/ACL/calendar/receipt/models remain untouched.
+Timing, orders, maintenance, DB0 CLOSED. Old HOLD and ROOT_CAUSE_UNPROVEN unchanged.

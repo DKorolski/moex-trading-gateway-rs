@@ -1,4 +1,18 @@
 IMOEXF independent reference-only consumer V1 — SOURCE REVIEW CANDIDATE
+R1 correction04.12.2026 (baseline6e9107aa): exact context/EOD dependencies
+persisted in existing SQLite sessions row, schema user_version=2. No implicit
+migration from undeployed R0 prototype DBs. Restart/reconnect/transition rechecks
+at most two active contexts plus latest known EOD before resuming the model.
+Missing/changed accepted EOD or sealed regression blocks consumer, not WAIT.
+Future unknown Plan with no canonical rows remains WAIT; rows without Plan corrupt.
+Historical checkpoints replay fully at open/start, only current session on poll.
+Independent captured-wire control is in fixtures/captured-wire-r1, with explicit
+9b/native-prefix and retained terminal/EOD provenance. It aggregates embedded M1
+via Python Decimal, not VerifiedDay::model_input. Original payload bytes unchanged.
+Calendar extension is append-only after latest accepted model date; past edits
+block even at a sealed-session transition. A polling timestamp alone no longer
+emits CONSUMER_STATE every second. Operational deployment remains CLOSED.
+
 04.12.2026. Base1297708a, internal milestone e64ca0ee. Не deployment/activation.
 
 Scope

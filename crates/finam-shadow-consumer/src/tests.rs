@@ -25,6 +25,168 @@ use std::{
 #[path = "tests/redis.rs"]
 mod redis_tests;
 
+#[test]
+fn restart_requires_exact_context_and_preserves_accepted_eod() {
+    for change in 0..3 {
+        let dir = Directory::new();
+        let id = identity(Profile::WeekdayOnly);
+        let mut journal = Journal::create(&dir.state(), id.clone()).unwrap();
+        journal.start().unwrap();
+        let raw = export(target(), 3, false, None);
+        journal
+            .consume_export(raw.clone(), &expected(), &contexts())
+            .unwrap();
+        drop(journal);
+        let mut reopened = Journal::open(&dir.state(), id.clone()).unwrap();
+        reopened.start().unwrap();
+        let mut deps = contexts();
+        match change {
+            0 => deps.clear(),
+            1 => {
+                let raw = export_prices(
+                    date("2026-11-30"),
+                    102,
+                    true,
+                    None,
+                    Some(&vec!["100.5"; 102]),
+                );
+                deps[1] = VerifiedDay::validate(&id.binding, raw).unwrap();
+            }
+            _ => {
+                let mut raw = export(date("2026-11-30"), 102, true, None);
+                raw.sessions.truncate(1);
+                deps[1] = VerifiedDay::validate(&id.binding, raw).unwrap();
+            }
+        }
+        assert!(
+            reopened.consume_export(raw, &expected(), &deps).is_err(),
+            "change={change}"
+        );
+        drop(reopened);
+        assert!(Journal::open(&dir.state(), id).is_err());
+    }
+}
+
+#[test]
+fn sealed_state_regression_and_checkpoint_context_tamper_never_resume() {
+    for fault in 0..2 {
+        let dir = Directory::new();
+        let id = identity(Profile::WeekdayOnly);
+        let mut journal = Journal::create(&dir.state(), id.clone()).unwrap();
+        journal.start().unwrap();
+        journal
+            .consume_export(export(target(), 102, true, None), &expected(), &contexts())
+            .unwrap();
+        drop(journal);
+        if fault == 0 {
+            let mut j = Journal::open(&dir.state(), id.clone()).unwrap();
+            j.start().unwrap();
+            let mut raw = export(target(), 102, true, None);
+            raw.sessions.truncate(1);
+            assert!(j.consume_export(raw, &expected(), &contexts()).is_err());
+            drop(j);
+        } else {
+            let db = rusqlite::Connection::open(dir.state()).unwrap();
+            let raw: String = db
+                .query_row("SELECT contexts FROM sessions", [], |r| r.get(0))
+                .unwrap();
+            let mut deps: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            deps[0]["canonical_sha256"] = json!("0".repeat(64));
+            db.execute("UPDATE sessions SET contexts=?1", [deps.to_string()])
+                .unwrap();
+            drop(db);
+        }
+        assert!(Journal::open(&dir.state(), id).is_err());
+    }
+}
+
+#[test]
+fn calendar_extension_and_log_key_keep_accepted_past_immutable() {
+    let dir = Directory::new();
+    let id = identity(Profile::WeekdayOnly);
+    let mut journal = Journal::create(&dir.state(), id).unwrap();
+    journal.start().unwrap();
+    let raw = export(target(), 3, false, None);
+    journal
+        .consume_export(raw.clone(), &expected(), &contexts())
+        .unwrap();
+    let before = journal.session_state(target()).unwrap();
+    let mut extended = expected();
+    extended.push(target() + Duration::days(1));
+    assert_eq!(
+        journal
+            .consume_export(raw.clone(), &extended, &[])
+            .unwrap()
+            .committed,
+        0
+    );
+    assert_eq!(before, journal.session_state(target()).unwrap());
+    let key = crate::runtime::status_key(
+        &json!({"readiness":"REFERENCE_CAUGHT_UP_TO_RETAINED","polled_at_ms":1,"source_last_close_ms":42}),
+    );
+    for at in 2..102 {
+        assert_eq!(
+            key,
+            crate::runtime::status_key(
+                &json!({"readiness":"REFERENCE_CAUGHT_UP_TO_RETAINED","polled_at_ms":at,"source_last_close_ms":42})
+            )
+        );
+    }
+    extended.remove(0);
+    assert!(journal.consume_export(raw, &extended, &[]).is_err());
+}
+
+#[test]
+fn multi_session_checkpoint_replay_capacity_and_poll_cost_are_measured() {
+    let dates: Vec<_> = [
+        "2026-11-20",
+        "2026-11-23",
+        "2026-11-24",
+        "2026-11-25",
+        "2026-11-26",
+    ]
+    .iter()
+    .map(|s| date(s))
+    .collect();
+    let id = identity(Profile::WeekdayOnly);
+    let dir = Directory::new();
+    let mut j = Journal::create(&dir.state(), id.clone()).unwrap();
+    j.start().unwrap();
+    let mut deps: Vec<_> = dates[..2]
+        .iter()
+        .map(|d| VerifiedDay::validate(&id.binding, export(*d, 102, true, None)).unwrap())
+        .collect();
+    for d in &dates[2..] {
+        let raw = export(*d, 102, true, None);
+        j.consume_export(raw.clone(), &dates, &deps).unwrap();
+        deps.push(VerifiedDay::validate(&id.binding, raw).unwrap());
+    }
+    drop(j);
+    let started = std::time::Instant::now();
+    let mut j = Journal::open(&dir.state(), id).unwrap();
+    j.start().unwrap();
+    let reopen_ms = started.elapsed().as_secs_f64() * 1000.;
+    j.accept_authorities(&deps, 0).unwrap();
+    let mut times = vec![];
+    for _ in 0..10 {
+        let started = std::time::Instant::now();
+        assert_eq!(
+            j.consume_export(export(dates[4], 102, true, None), &dates, &[])
+                .unwrap()
+                .committed,
+            0
+        );
+        times.push(started.elapsed().as_secs_f64() * 1000.);
+    }
+    times.sort_by(f64::total_cmp);
+    let bytes = std::fs::metadata(dir.state()).unwrap().len();
+    assert!(bytes < 16 * 1024 * 1024);
+    println!(
+        "R1_CONSUMER_COST {}",
+        json!({"scope":"LOCAL_SYNTHETIC_NOT_DEPLOYMENT_LIMITS","sessions":3,"model_steps":303,"sqlite_bytes":bytes,"reopen_and_start_ms":reopen_ms,"ten_same_day_polls_p50_ms":times[5],"ten_same_day_polls_max_ms":times[9],"historical_checkpoint_replay_each_poll":false,"retention_trim":false})
+    );
+}
+
 /// Independent old frozen-context/NumericalSession path on exactly the projected
 /// rows. Fixture clocks remain synthetic; no production LIVE evidence is made.
 fn legacy_numerical_oracle(raw: &DayExport) -> serde_json::Value {
@@ -203,7 +365,7 @@ fn empty_pending_is_policy_wait_not_durable_corruption_or_retimed_fill() {
         .consume_export(
             export_prices(target(), 4, false, Some(2), Some(&prices)),
             &expected(),
-            &[],
+            &contexts(),
         )
         .unwrap_err();
     assert!(error

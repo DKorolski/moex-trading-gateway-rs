@@ -20,6 +20,21 @@ pub async fn tick(
     journal: &mut Journal,
     today: NaiveDate,
 ) -> Result<Value> {
+    journal.check_calendar(&c.expected_sessions)?;
+    let connection = reader.connection_generation().await?;
+    if journal.authority_check_due(connection) {
+        let mut observed = vec![];
+        for known in journal.required_authorities()? {
+            let raw = match reader.day(known.day).await {
+                Err(ReadError::WaitingPlan) => {
+                    return Err(ReadError::Corrupt("accepted_context_plan_missing").into())
+                }
+                r => r?,
+            };
+            observed.push(VerifiedDay::validate(&c.identity.binding, raw)?);
+        }
+        journal.accept_authorities(&observed, connection)?;
+    }
     let latest = journal.latest_day()?;
     let day = match latest {
         Some((day, false)) => Some(day),
@@ -127,11 +142,12 @@ pub async fn run(c: Config, mut stop: tokio::sync::watch::Receiver<bool>) -> Res
                 anyhow::bail!("reference binding blocked; inspect durable state");
             }
         };
-        if status != last || logged.elapsed().as_secs() >= 60 {
+        let key = status_key(&status);
+        if key != last || logged.elapsed().as_secs() >= 60 {
             emit(
                 json!({"event":"CONSUMER_STATE","status":status,"successful_redis_connections":reader.successful_connections,"reference_only":true,"live_credit":false}),
             )?;
-            last = status;
+            last = key;
             logged = Instant::now();
         }
         tokio::select! {biased;_=stop.changed()=>break,_=tokio::time::sleep(std::time::Duration::from_millis(c.poll_ms))=>{}}
@@ -140,6 +156,13 @@ pub async fn run(c: Config, mut stop: tokio::sync::watch::Receiver<bool>) -> Res
         json!({"event":"CONSUMER_STOPPED","generation":generation,"source_mutated":false,"orders":false}),
     )?;
     Ok(())
+}
+pub(crate) fn status_key(status: &Value) -> Value {
+    let mut key = status.clone();
+    if let Some(map) = key.as_object_mut() {
+        map.remove("polled_at_ms");
+    }
+    key
 }
 fn emit(v: Value) -> Result<()> {
     let mut out = std::io::stdout().lock();
