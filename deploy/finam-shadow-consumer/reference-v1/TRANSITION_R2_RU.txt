@@ -1,0 +1,27 @@
+WP2 focused transition correction — 04.12.2026
+
+WAIT_SESSION проверяет известный checkpoint, но не выдаёт разрешение на будущую
+сессию. При наличии нового Plan и отсутствии локальной session row runtime заново
+читает не более трёх authority последнего checkpoint, независимо от connection
+cache. Обычный same-day poll сохраняет прежний cache.
+
+При выборе контекстов и перед созданием session row сверяются совпадающие даты
+со всеми сохранёнными contexts/eod_authority. Это локальные metadata, не удалённый
+full-history scan и не повторный numerical replay. Warmup без собственной строки
+sessions не может получить новый fingerprint. Неизвестный будущий контекст остаётся
+WAIT_CONTEXT; утрата уже принятого EOD — durable local binding HOLD.
+
+Focused gates: seal → успешный WAIT_SESSION → valid-but-changed warmup → новая
+сессия на том же соединении; утрата известного EOD после cache; положительный
+неизменённый переход; защита journal от повторно выбранного изменённого warmup
+после ранее успешной authority check. При HOLD checkpoint/state/marks/dedup не
+меняются, новая сессия не создаётся. Synthetic cost gate: 12 модельных сессий
+плюс два warmup, reopen/start и десять same-day polls.
+
+Численные kernels, profiles, canonical wire fixture, MD writer, Redis command
+allowlist, confirmed-empty, WAIT_MODEL_POLICY, LIVE2s не меняются. Helper экспорта
+synthetic service fixture существует только в test ELF, не в production CLI.
+
+Этот source/release комплект не разрешает deployment/activation. Рабочий gateway9b,
+его Redis/ACL/calendar/receipt flag не меняются. Calendar и first_model_day будущего
+deployment требуют проверки фактических retained EOD и отдельной приёмки.

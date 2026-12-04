@@ -137,13 +137,81 @@ fn calendar_extension_and_log_key_keep_accepted_past_immutable() {
 }
 
 #[test]
+#[ignore = "synthetic payload helper for isolated native service qualification only"]
+fn consumer_native_service_fixture() {
+    let path = std::env::var("FINAM_CONSUMER_NATIVE_FIXTURE").expect("owned output path");
+    assert!(std::path::Path::new(&path).is_absolute());
+    let days: Vec<_> = expected()
+        .into_iter()
+        .map(|d| export(d, 102, true, None))
+        .collect();
+    let body = json!({"synthetic":true,"identity":identity(Profile::WeekdayOnly),
+        "expected_sessions":expected(),"first_model_day":target(),"days":days,
+        "live_credit":false,"orders":false});
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)
+        .and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(&serde_json::to_vec(&body).unwrap())
+        })
+        .unwrap();
+}
+
+#[test]
+fn selected_warmup_cannot_rebind_after_cached_authority_check() {
+    let dir = Directory::new();
+    let id = identity(Profile::WeekdayOnly);
+    let mut j = Journal::create(&dir.state(), id.clone()).unwrap();
+    j.start().unwrap();
+    let mut deps = contexts();
+    let raw = export(target(), 102, true, None);
+    j.consume_export(raw.clone(), &expected(), &deps).unwrap();
+    deps.push(VerifiedDay::validate(&id.binding, raw).unwrap());
+    j.accept_authorities(&deps, 17).unwrap();
+    assert!(!j.authority_check_due(17));
+    let before = j.session_state(target()).unwrap();
+    let next = target() + Duration::days(1);
+    let mut calendar = expected();
+    calendar.push(next);
+    deps[1] = VerifiedDay::validate(
+        &id.binding,
+        export_prices(
+            date("2026-11-30"),
+            102,
+            true,
+            None,
+            Some(&vec!["100.5"; 102]),
+        ),
+    )
+    .unwrap();
+    assert!(j
+        .consume_export(export(next, 2, false, None), &calendar, &deps)
+        .is_err());
+    assert!(!j.contains_day(next).unwrap());
+    assert_eq!(j.session_state(target()).unwrap(), before);
+    drop(j);
+    assert!(Journal::open(&dir.state(), id).is_err());
+}
+
+#[test]
 fn multi_session_checkpoint_replay_capacity_and_poll_cost_are_measured() {
     let dates: Vec<_> = [
-        "2026-11-20",
-        "2026-11-23",
-        "2026-11-24",
-        "2026-11-25",
-        "2026-11-26",
+        "2026-10-12",
+        "2026-10-13",
+        "2026-10-14",
+        "2026-10-15",
+        "2026-10-16",
+        "2026-10-19",
+        "2026-10-20",
+        "2026-10-21",
+        "2026-10-22",
+        "2026-10-23",
+        "2026-10-26",
+        "2026-10-27",
+        "2026-10-28",
+        "2026-10-29",
     ]
     .iter()
     .map(|s| date(s))
@@ -171,7 +239,7 @@ fn multi_session_checkpoint_replay_capacity_and_poll_cost_are_measured() {
     for _ in 0..10 {
         let started = std::time::Instant::now();
         assert_eq!(
-            j.consume_export(export(dates[4], 102, true, None), &dates, &[])
+            j.consume_export(export(*dates.last().unwrap(), 102, true, None), &dates, &[])
                 .unwrap()
                 .committed,
             0
@@ -182,8 +250,8 @@ fn multi_session_checkpoint_replay_capacity_and_poll_cost_are_measured() {
     let bytes = std::fs::metadata(dir.state()).unwrap().len();
     assert!(bytes < 16 * 1024 * 1024);
     println!(
-        "R1_CONSUMER_COST {}",
-        json!({"scope":"LOCAL_SYNTHETIC_NOT_DEPLOYMENT_LIMITS","sessions":3,"model_steps":303,"sqlite_bytes":bytes,"reopen_and_start_ms":reopen_ms,"ten_same_day_polls_p50_ms":times[5],"ten_same_day_polls_max_ms":times[9],"historical_checkpoint_replay_each_poll":false,"retention_trim":false})
+        "R2_CONSUMER_COST {}",
+        json!({"scope":"SYNTHETIC_NOT_DEPLOYMENT_LIMITS","sessions":12,"warmup_sessions":2,"model_steps":1212,"sqlite_bytes":bytes,"reopen_and_start_ms":reopen_ms,"ten_same_day_polls_p50_ms":times[5],"ten_same_day_polls_max_ms":times[9],"historical_checkpoint_replay_each_poll":false,"retention_trim":false})
     );
 }
 

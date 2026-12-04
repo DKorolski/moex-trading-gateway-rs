@@ -23,17 +23,7 @@ pub async fn tick(
     journal.check_calendar(&c.expected_sessions)?;
     let connection = reader.connection_generation().await?;
     if journal.authority_check_due(connection) {
-        let mut observed = vec![];
-        for known in journal.required_authorities()? {
-            let raw = match reader.day(known.day).await {
-                Err(ReadError::WaitingPlan) => {
-                    return Err(ReadError::Corrupt("accepted_context_plan_missing").into())
-                }
-                r => r?,
-            };
-            observed.push(VerifiedDay::validate(&c.identity.binding, raw)?);
-        }
-        journal.accept_authorities(&observed, connection)?;
+        verify_authorities(c, reader, journal, connection).await?;
     }
     let latest = journal.latest_day()?;
     let day = match latest {
@@ -55,6 +45,12 @@ pub async fn tick(
         }
         other => other?,
     };
+    // WAIT_SESSION may have validated this connection before the next Plan
+    // existed. That is not authority for an actual new-session transition.
+    // Ordinary same-day polls keep their bounded connection cache.
+    if !existing {
+        verify_authorities(c, reader, journal, connection).await?;
+    }
     let mut contexts = vec![];
     if !existing && c.identity.profile.decisions(day) {
         let required: Vec<_> = c
@@ -74,6 +70,7 @@ pub async fn tick(
                 r => r?,
             };
             let verified = VerifiedDay::validate(&c.identity.binding, raw)?;
+            journal.check_context_authorities(std::slice::from_ref(&verified))?;
             if !verified.is_sealed() {
                 return Err(ContextWait.into());
             }
@@ -92,6 +89,36 @@ pub async fn tick(
         json!({"readiness":"REFERENCE_CAUGHT_UP_TO_RETAINED","day":day,"source_last_close_ms":last_close_ms,"polled_at_ms":chrono::Utc::now().timestamp_millis(),"committed":commit.committed,"cursor_already_committed":commit.already_committed,"sealed":commit.sealed,
         "model_slots":state["regular_slots_accounted"],"virtual_trades":state["model"]["trades"].as_array().map(|a|a.len()),"generation":commit.generation,"live_credit":false,"orders":false}),
     )
+}
+async fn verify_authorities(
+    c: &Config,
+    reader: &mut Reader,
+    journal: &mut Journal,
+    connection: u64,
+) -> Result<()> {
+    let checked = async {
+        let mut observed = vec![];
+        for known in journal.required_authorities()? {
+            let raw = match reader.day(known.day).await {
+                Err(ReadError::WaitingPlan) => {
+                    return Err(ReadError::Corrupt("accepted_context_plan_missing").into())
+                }
+                r => r?,
+            };
+            observed.push(VerifiedDay::validate(&c.identity.binding, raw)?);
+        }
+        journal.accept_authorities(&observed, connection)
+    }
+    .await;
+    if let Err(error) = &checked {
+        if !matches!(
+            error.downcast_ref::<ReadError>(),
+            Some(ReadError::Unavailable | ReadError::Changed)
+        ) {
+            journal.block()?;
+        }
+    }
+    checked
 }
 pub async fn run(c: Config, mut stop: tokio::sync::watch::Receiver<bool>) -> Result<()> {
     c.validate()?;

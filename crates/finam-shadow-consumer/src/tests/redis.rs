@@ -225,6 +225,129 @@ impl Fixture {
 
 #[tokio::test]
 #[ignore = "owned disposable Redis only"]
+async fn redis_cached_wait_session_cannot_rebind_warmup_at_transition() {
+    cached_wait_session_transition(1).await;
+}
+
+#[tokio::test]
+#[ignore = "owned disposable Redis only"]
+async fn redis_cached_wait_session_cannot_hide_known_eod_loss() {
+    cached_wait_session_transition(2).await;
+}
+
+#[tokio::test]
+#[ignore = "owned disposable Redis only"]
+async fn redis_cached_wait_session_unchanged_transition_and_same_day_cache() {
+    cached_wait_session_transition(0).await;
+}
+
+fn committed_rows(dir: &Directory) -> Vec<Vec<rusqlite::types::Value>> {
+    let db = rusqlite::Connection::open_with_flags(
+        dir.state(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut rows = vec![];
+    for sql in [
+        "SELECT * FROM sessions ORDER BY day",
+        "SELECT * FROM inputs ORDER BY day,slot_index",
+    ] {
+        let mut q = db.prepare(sql).unwrap();
+        let n = q.column_count();
+        rows.extend(
+            q.query_map([], |r| (0..n).map(|i| r.get(i)).collect())
+                .unwrap()
+                .map(Result::unwrap),
+        );
+    }
+    rows
+}
+
+async fn cached_wait_session_transition(fault: u8) {
+    let mut f = Fixture::new().await;
+    for d in [date("2026-11-27"), date("2026-11-30"), target()] {
+        f.seed(export(d, 102, true, None)).await;
+    }
+    let dir = Directory::new();
+    let mut c = f.config(&dir);
+    let next = target() + Duration::days(1);
+    c.expected_sessions.push(next);
+    c.calendar_sha256 = digest(&serde_json::to_vec(&c.expected_sessions).unwrap());
+    let mut journal = Journal::create(&dir.state(), c.identity.clone()).unwrap();
+    journal.start().unwrap();
+    let mut reader = Reader::new(f.reader_url.clone(), f.binding.clone()).unwrap();
+    runtime::tick(&c, &mut reader, &mut journal, target())
+        .await
+        .unwrap();
+    assert_eq!(journal.latest_day().unwrap(), Some((target(), true)));
+    let wait = runtime::tick(&c, &mut reader, &mut journal, target())
+        .await
+        .unwrap();
+    assert_eq!(wait["readiness"], "WAIT_SESSION");
+    let connection = reader.connection_generation().await.unwrap();
+    assert!(!journal.authority_check_due(connection));
+    let before = committed_rows(&dir);
+    match fault {
+        1 => {
+            let d = date("2026-11-30");
+            assert!(
+                !journal.contains_day(d).unwrap(),
+                "warmup has no own session row"
+            );
+            f.replace_day(
+                d,
+                export_prices(d, 102, true, None, Some(&vec!["100.5"; 102])),
+            )
+            .await;
+        }
+        2 => {
+            let _: usize = redis::cmd("XDEL")
+                .arg(format!("{}:imoexf:sessions", f.root()))
+                .arg(format!("{}-1", ms(target(), 0, 0)))
+                .query_async(&mut f.admin)
+                .await
+                .unwrap();
+        }
+        _ => {}
+    }
+    f.seed(export(next, 2, false, None)).await;
+    let result = runtime::tick(&c, &mut reader, &mut journal, next).await;
+    assert_eq!(reader.connection_generation().await.unwrap(), connection);
+    if fault == 0 {
+        assert_eq!(result.unwrap()["committed"], 2);
+        let n = reader.day_reads.len();
+        assert_eq!(
+            runtime::tick(&c, &mut reader, &mut journal, next)
+                .await
+                .unwrap()["committed"],
+            0
+        );
+        assert_eq!(
+            &reader.day_reads[n..],
+            &[next],
+            "ordinary same-day poll stays bounded"
+        );
+        drop(journal);
+        assert!(Journal::open(&dir.state(), c.identity).is_ok());
+    } else {
+        assert!(result.is_err());
+        assert_eq!(
+            committed_rows(&dir),
+            before,
+            "checkpoint, state, marks and dedup unchanged"
+        );
+        assert!(!journal.contains_day(next).unwrap());
+        drop(journal);
+        assert!(
+            Journal::open(&dir.state(), c.identity).is_err(),
+            "durable local HOLD"
+        );
+    }
+    f.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "owned disposable Redis only"]
 async fn redis_restart_rejects_changed_missing_context_and_eod_before_model_resume() {
     for fault in 0..4 {
         let mut f = Fixture::new().await;

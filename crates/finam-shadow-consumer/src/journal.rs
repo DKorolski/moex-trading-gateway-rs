@@ -413,6 +413,12 @@ impl Journal {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?,r.get(5)?,r.get(6)?)),
             )
             .optional()?;
+        if prior.is_none() {
+            // A warmup date need not have its own sessions row. Bind newly
+            // selected contexts against every previously accepted dependency,
+            // not just modeled-session prefixes or the latest cached proof.
+            self.check_context_authorities(contexts)?;
+        }
         let eod_authority = day
             .is_sealed()
             .then(|| day.sealed_authority())
@@ -674,6 +680,43 @@ impl Journal {
         }
         ensure!(deps.len() <= 3, "authority dependency bound");
         Ok(deps)
+    }
+    /// Only on context selection/new-session admission. Local metadata scan;
+    /// no remote history fetch or numerical replay on ordinary same-day polls.
+    pub fn check_context_authorities(&mut self, days: &[VerifiedDay]) -> Result<()> {
+        let checked = (|| -> Result<()> {
+            let mut query = self
+                .conn
+                .prepare("SELECT contexts,eod_authority FROM sessions ORDER BY day")?;
+            let rows = query.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
+            for row in rows {
+                let (contexts, eod) = row?;
+                let mut known: Vec<DayAuthority> = serde_json::from_str(&contexts)?;
+                if let Some(eod) = eod {
+                    known.push(serde_json::from_str(&eod)?);
+                }
+                ensure!(known.len() <= 3, "authority dependency bound");
+                for accepted in known {
+                    for day in days {
+                        if day.day()? == accepted.day {
+                            ensure!(
+                                day.binding() == &self.identity.binding
+                                    && day.sealed_authority()? == accepted,
+                                "selected context contradicts previously accepted authority"
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = checked {
+            self.block()?;
+            return Err(BindingError(error.to_string()).into());
+        }
+        Ok(())
     }
     pub fn accept_authorities(&mut self, days: &[VerifiedDay], connection: u64) -> Result<()> {
         let checked = (|| -> Result<()> {
