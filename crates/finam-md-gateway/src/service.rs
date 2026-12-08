@@ -36,6 +36,7 @@ use tokio_tungstenite::{
 };
 pub mod rest_resync;
 pub mod upstream_diagnostics;
+pub mod ws_diagnostics;
 
 /// Production has only fixed-origin adapters. The loopback transport seam is
 /// compiled exclusively into tests, never selected by config/env in a release.
@@ -540,6 +541,8 @@ async fn worker_feed(
     j.emit(Event::Start, 0, Details::default())?;
     let mut generation = 0u64;
     let recovery = crate::recovery::Recovery::default();
+    // Subscription and data commands must not forgive each other's failures.
+    let data_recovery = crate::recovery::Recovery::default();
     let mut attempts = 0u32;
     let mut waiting = crate::availability::Wait::default();
     loop {
@@ -555,7 +558,13 @@ async fn worker_feed(
             j.clone(),
             generation,
             progress.clone(),
-            (rx.clone(), coverage.clone(), recovery.clone()),
+            &mut waiting,
+            (
+                rx.clone(),
+                coverage.clone(),
+                recovery.clone(),
+                data_recovery.clone(),
+            ),
         );
         let result = work.await;
         if *rx.borrow() {
@@ -578,15 +587,26 @@ async fn worker_feed(
             Err(e) => {
                 if crate::availability::waiting(e) {
                     recovery.wait_availability()?;
+                    data_recovery.wait_availability()?;
                 } else {
                     recovery.failed()?;
+                    if matches!(
+                        e,
+                        Error::RedisUnavailable
+                            | Error::InventoryChanged
+                            | Error::ProjectionChanged
+                            | Error::CandidateInputsChanged
+                            | Error::Backpressure
+                    ) {
+                        data_recovery.failed()?;
+                    }
                 }
-                waiting.emit(
+                waiting.emit_m1(
                     &j,
-                    60,
                     generation,
                     Some(e),
                     auth.authority(i),
+                    &data_recovery,
                     &recovery,
                     auth.auth_generation(),
                 )?;
@@ -649,6 +669,7 @@ async fn pump(
     auth: Arc<Upstream>,
 ) -> Result<()> {
     let mut p = Protocol::new(i);
+    let diagnostic = ws_diagnostics::Context::new(&j, &auth, &grant, gen);
     let began = Instant::now();
     let mut last_rx = auth.now();
     let mut last_ping = Instant::now();
@@ -657,12 +678,12 @@ async fn pump(
     loop {
         tokio::select! {
          _=tick.tick()=>{
-          if !p.bound()&&began.elapsed()>Duration::from_secs(5)&&!p_handshake_sent(&p){return Err(Error::SubscribeTimeout)}
-          if pong.as_ref().is_some_and(|(at,_)|at.elapsed()>Duration::from_secs(5)){return Err(Error::Heartbeat)}
-          if pong.is_none()&&last_ping.elapsed()>=Duration::from_secs(15){let payload=gen.to_be_bytes().to_vec();tokio::time::timeout(Duration::from_secs(2),ws.send(Message::Ping(payload.clone()))).await.map_err(|_|Error::UpstreamUnavailable)?.map_err(socket_error)?;pong=Some((Instant::now(),payload));last_ping=Instant::now();j.emit(Event::Heartbeat,gen,Details{received_at_ms:Some(last_rx),..Default::default()})?;}
+          if !p.bound()&&began.elapsed()>Duration::from_secs(5)&&!p_handshake_sent(&p){return Err(diagnostic.deadline(ws_diagnostics::Stage::Handshake))}
+          if pong.as_ref().is_some_and(|(at,_)|at.elapsed()>Duration::from_secs(5)){return Err(diagnostic.pong_timeout())}
+          if pong.is_none()&&last_ping.elapsed()>=Duration::from_secs(15){let payload=gen.to_be_bytes().to_vec();diagnostic.write(ws_diagnostics::Stage::WritePing,ws.send(Message::Ping(payload.clone()))).await?;pong=Some((Instant::now(),payload));last_ping=Instant::now();j.emit(Event::Heartbeat,gen,Details{received_at_ms:Some(last_rx),..Default::default()})?;}
          },
          message=ws.next()=>{
-          let message=message.ok_or(Error::UpstreamUnavailable)?.map_err(socket_error)?;let now=DateTime::<Utc>::from_timestamp_millis(auth.now()).ok_or(Error::Clock)?;last_rx=now.timestamp_millis();
+          let message=message.ok_or_else(||diagnostic.eof())?.map_err(|e|diagnostic.socket(ws_diagnostics::Stage::Read,e))?;let now=DateTime::<Utc>::from_timestamp_millis(auth.now()).ok_or(Error::Clock)?;last_rx=now.timestamp_millis();
           match message {
            Message::Text(text)=>{
             let observed = match p.receive_diagnosed(&text,now) {
@@ -674,7 +695,7 @@ async fn pump(
              }
             };
             match observed {
-            Observed::Handshake=>{j.emit(Event::Handshake,gen,Details::default())?;if now.timestamp_millis()>=grant.expires_at_ms-1000{return Err(Error::AuthUnavailable)}let request=broker_finam::build_ws_subscribe_bars_request(i.venue_symbol(),"TIME_FRAME_M1",&grant.token);tokio::time::timeout(Duration::from_secs(2),ws.send(Message::Text(request.to_string()))).await.map_err(|_|Error::UpstreamUnavailable)?.map_err(socket_error)?;p.sent()?;sent.store(true,Ordering::SeqCst);j.emit(Event::SubscribeSent,gen,Details::default())?;},
+            Observed::Handshake=>{j.emit(Event::Handshake,gen,Details::default())?;if now.timestamp_millis()>=grant.expires_at_ms-1000{return Err(Error::AuthUnavailable)}let request=broker_finam::build_ws_subscribe_bars_request(i.venue_symbol(),"TIME_FRAME_M1",&grant.token);diagnostic.write(ws_diagnostics::Stage::WriteSubscribe,ws.send(Message::Text(request.to_string()))).await?;p.sent()?;sent.store(true,Ordering::SeqCst);j.emit(Event::SubscribeSent,gen,Details::default())?;},
             Observed::Closed=>{
              j.emit_bounded(Event::ProtocolControl,gen,Details{auth_generation:Some(grant.generation),protocol:Some(crate::protocol::Diagnostic::new(crate::protocol::Stage::Control,crate::protocol::Reason::SessionClosed,crate::protocol::FrameKind::Text,text.len(),Error::Closed)),..Default::default()})?;
              return Err(Error::UpstreamUnavailable);
@@ -685,9 +706,9 @@ async fn pump(
              tx.try_send(Batch{rows,received:last_rx,bound:true}).map_err(|_|Error::Backpressure)?;
             },
            }},
-           Message::Ping(_)=>{tokio::time::timeout(Duration::from_secs(2),ws.flush()).await.map_err(|_|Error::UpstreamUnavailable)?.map_err(socket_error)?;},
+           Message::Ping(_)=>{diagnostic.write(ws_diagnostics::Stage::WriteFlush,ws.flush()).await?;},
            Message::Pong(payload)=>{if pong.as_ref().is_some_and(|(_,p)|p==&payload){pong=None;}},
-           Message::Close(frame)=>return Err(close_error(frame.as_ref().map(|f|f.code))),
+           Message::Close(frame)=>return Err(diagnostic.close(frame.as_ref().map(|f|f.code))),
            other=>{
             let (kind,size)=match other {Message::Binary(b)=>(crate::protocol::FrameKind::Binary,b.len()),_=>(crate::protocol::FrameKind::Other,0)};
             j.emit_bounded(Event::ProtocolRejected,gen,Details{auth_generation:Some(grant.generation),protocol:Some(crate::protocol::Diagnostic::new(crate::protocol::Stage::Pump,crate::protocol::Reason::MessageKind,kind,size,Error::Protocol)),..Default::default()})?;
@@ -739,10 +760,17 @@ fn close_error(
     }
 }
 
-async fn connect(upstream: &Upstream, grant: &crate::auth::Grant) -> Result<Socket> {
+async fn connect(
+    upstream: &Upstream,
+    grant: &crate::auth::Grant,
+    j: &Journal,
+    gen: u64,
+) -> Result<Socket> {
+    let diagnostic = ws_diagnostics::Context::new(j, upstream, grant, gen);
     #[cfg(test)]
     if let Some(wire) = &upstream.wire {
-        return wire.connect().await;
+        return diagnostic
+            .connected(tokio::time::timeout(Duration::from_secs(5), wire.connect()).await);
     }
     let _ = upstream;
     let mut request = "wss://api.finam.ru/ws"
@@ -758,14 +786,14 @@ async fn connect(upstream: &Upstream, grant: &crate::auth::Grant) -> Result<Sock
         max_frame_size: Some(256 * 1024),
         ..Default::default()
     };
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        connect_async_with_config(request, Some(config), true),
+    diagnostic.connected(
+        tokio::time::timeout(Duration::from_secs(5), async {
+            connect_async_with_config(request, Some(config), true)
+                .await
+                .map(|v| v.0)
+        })
+        .await,
     )
-    .await
-    .map_err(|_| Error::UpstreamUnavailable)?
-    .map(|v| v.0)
-    .map_err(socket_error)
 }
 async fn iteration(
     c: Arc<Config>,
@@ -774,13 +802,15 @@ async fn iteration(
     j: Arc<Journal>,
     gen: u64,
     progress: Arc<AtomicBool>,
+    availability: &mut crate::availability::Wait,
     signals: (
         watch::Receiver<bool>,
         watch::Sender<Option<crate::m10::Coverage>>,
         crate::recovery::Recovery,
+        crate::recovery::Recovery,
     ),
 ) -> Result<()> {
-    let (mut stop, coverage, recovery) = signals;
+    let (mut stop, coverage, recovery, data_recovery) = signals;
     struct ClearCoverage(watch::Sender<Option<crate::m10::Coverage>>);
     impl Drop for ClearCoverage {
         fn drop(&mut self) {
@@ -815,7 +845,7 @@ async fn iteration(
             },
         )?;
         j.emit(Event::WsConnecting, gen, Details::default())?;
-        let socket = connect(&auth, &grant).await?;
+        let socket = connect(&auth, &grant, &j, gen).await?;
         j.emit(Event::WsConnected, gen, Details::default())?;
         Ok::<_, Error>((publisher, previous, socket, grant))
     };
@@ -854,10 +884,18 @@ async fn iteration(
                 i,
                 &j,
                 gen,
-                (&progress, previous.as_ref().map(|r| r.open_ms), &recovery),
+                (
+                    &progress,
+                    previous.as_ref().map(|r| r.open_ms),
+                    &data_recovery,
+                    &recovery,
+                ),
             );
             tokio::pin!(synced);
-            tokio::select! {r=&mut handle=>{joined=true;return r.map_err(|_|Error::Closed)?},r=recovery.limit(&mut synced)=>r?}
+            tokio::select! {r=&mut handle=>{joined=true;return r.map_err(|_|Error::Closed)?},r=recovery.limit(data_recovery.limit(&mut synced))=>r?}
+            // Known closed/no-gap work can legitimately contain no REST call.
+            // It still cannot bypass an unresolved subscription's remainder.
+            recovery.usable()?;
             let subscribed = async {
                 while !sent.load(Ordering::SeqCst) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -882,12 +920,11 @@ async fn iteration(
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             let mut refresh = tokio::time::interval(Duration::from_secs(30));
             let mut renewal = tokio::task::JoinSet::new();
-            let mut availability = crate::availability::Wait::default();
             loop {
                 tokio::select! {
                  biased;
                  r=&mut handle=>{joined=true;return r.map_err(|_|Error::Closed)?},
-                 batch=frames.recv()=>{let b=batch.ok_or(Error::Closed)?;bound|=b.bound;if b.bound&&bound_from.is_none(){bound_from=Some((b.received.div_euclid(60000)+1)*60000)}for row in b.rows{pending.insert(row.open_ts.timestamp_millis(),(row,b.received));}if pending.len()>1024{return Err(Error::Backpressure)}},
+                 batch=frames.recv()=>{let b=batch.ok_or(Error::Closed)?;if b.bound&&!bound{recovery.progressed();}bound|=b.bound;if b.bound&&bound_from.is_none(){bound_from=Some((b.received.div_euclid(60000)+1)*60000)}for row in b.rows{pending.insert(row.open_ts.timestamp_millis(),(row,b.received));}if pending.len()>1024{return Err(Error::Backpressure)}},
                  _=refresh.tick()=>{if renewal.is_empty(){let a=auth.clone();renewal.spawn(async move{a.grant().await});}},
                  outcome=renewal.join_next(),if !renewal.is_empty()=>{match outcome.ok_or(Error::AuthUnavailable)?.map_err(|_|Error::AuthUnavailable)?{Ok(g)=>j.emit(Event::AuthReady,gen,Details{auth_generation:Some(g.generation),expires_at_ms:Some(g.expires_at_ms),..Default::default()})?,Err(e)if e.retryable()=>{},Err(e)=>return Err(e)}},
                  _=tick.tick()=>{
@@ -897,7 +934,7 @@ async fn iteration(
                    // A forming row was received earlier; finalization time is separate from
                    // its original network receipt, never retimed to pretend Live delivery.
                    let record=Record::from_bar(&bar,i,source,received,now,gen)?;
-                   let outcome=publish(&publisher,&record,&j,gen,&progress,&recovery).await?;
+                   let outcome=data_recovery.limit(publish(&publisher,&record,&j,gen,&progress,&data_recovery)).await?;
                    // An exact canonical duplicate is real fresh WS observation,
                    // not a new canonical append and never retrospective LIVE.
                    if source==Origin::WsObserved&&matches!(outcome,Some(Published::Appended|Published::ExactDuplicate)) {
@@ -909,7 +946,7 @@ async fn iteration(
                   // branch is raced by STOP and the same active recovery budget.
                   let _cal=auth.calendar(i,&j,60).await?;
                   let phase=auth.authority(i).phase;
-                  availability.emit(&j,60,gen,None,auth.authority(i),&recovery,auth.auth_generation())?;
+                  availability.emit_m1(&j,gen,None,auth.authority(i),&data_recovery,&recovery,auth.auth_generation())?;
                   let fresh=last_verified_ws_close.is_some_and(|close|close<=now&&now.saturating_sub(close)<=180000);
                   if bound&&!ready&&matches!(phase,crate::availability::Phase::Trading|crate::availability::Phase::Auction)&&pending.iter().all(|(k,_)|k.saturating_add(61000)>now)&&fresh{let cp=publisher.checkpoint().await?;j.emit(Event::Ready,gen,Details{cursor_open_ms:cp.as_ref().map(|r|r.open_ms),fresh_bar_observed:Some(true),..Default::default()})?;ready=true;}
                   if ready&&!fresh{ready=false;j.emit(Event::TransportObserving,gen,Details{fresh_bar_observed:Some(false),..Default::default()})?;}
@@ -959,6 +996,7 @@ async fn publish(
     progress: &AtomicBool,
     recovery: &crate::recovery::Recovery,
 ) -> Result<Option<Published>> {
+    recovery.check()?;
     if !j.permits(60, r.open_ms, r.close_ms)? {
         j.emit_bounded(
             Event::PublicationVeto,
@@ -972,6 +1010,7 @@ async fn publish(
         return Ok(None);
     }
     let receipt = p.publish_confirmed(r).await?;
+    recovery.check()?;
     let event = match receipt.outcome {
         Published::Appended => {
             if r.source == Origin::WsObserved {
@@ -1025,9 +1064,14 @@ async fn resync(
     i: ShadowInstrument,
     j: &Journal,
     gen: u64,
-    frontier: (&AtomicBool, Option<i64>, &crate::recovery::Recovery),
+    frontier: (
+        &AtomicBool,
+        Option<i64>,
+        &crate::recovery::Recovery,
+        &crate::recovery::Recovery,
+    ),
 ) -> Result<()> {
-    let (progress, previous, recovery) = frontier;
+    let (progress, previous, recovery, subscription) = frontier;
     let cut = (a.now() - 1000).div_euclid(60000) * 60000;
     let calendar = a.calendar(i, j, 60).await?;
     let mut start = previous
@@ -1054,7 +1098,7 @@ async fn resync(
                 .all(|open| calendar.closed_m1(open, open + 60000, a.now()))
         {
             start = end;
-            recovery.progressed();
+            recovery.resolved_through(end);
             continue;
         }
         let begin = DateTime::<Utc>::from_timestamp_millis(start).ok_or(Error::Range)?;
@@ -1063,6 +1107,10 @@ async fn resync(
             ClosedM1RequestPlan::new(begin, finish, vec![finish]).map_err(|_| Error::Range)?;
         attempt = attempt.checked_add(1).ok_or(Error::Range)?;
         let evidence = rest_resync::fetch(a, i, &g, &plan, j, gen, attempt).await?;
+        // The endpoint is usable now. Enforce the retained remainder BEFORE
+        // admission, canonical writes, CAS and readback, not after a new error.
+        recovery.usable()?;
+        subscription.usable()?;
         let received = evidence.parts.first().map(|p| p.received_at);
         let diagnostic =
             rest_resync::Diagnostic::snapshot(i, gen, g.generation, attempt, &plan, &evidence);
@@ -1088,7 +1136,7 @@ async fn resync(
             publish(p, &r, j, gen, progress, recovery).await?;
         }
         start = end;
-        recovery.progressed(); // the exact requested interval, including known overlap, was resolved
+        recovery.resolved_through(end);
     }
     j.emit(
         Event::ResyncCompleted,

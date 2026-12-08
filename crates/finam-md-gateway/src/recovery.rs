@@ -9,6 +9,7 @@ pub(crate) struct Recovery {
 #[derive(Clone, Copy, Default)]
 struct Budget {
     sequence: u64,
+    verified_through: i64,
     at: Option<Instant>,
     /// Remaining ACTIVE gap time; external availability waiting does not spend it.
     paused: Option<Duration>,
@@ -26,6 +27,28 @@ impl Recovery {
             b.at = None;
             b.paused = None;
         });
+    }
+    /// A replay of an already verified range is not new progress. This cursor
+    /// is task-local and never changes the canonical Redis frontier.
+    pub fn resolved_through(&self, end: i64) {
+        self.deadline.send_modify(|b| {
+            if end > b.verified_through {
+                b.verified_through = end;
+                b.at = None;
+                b.paused = None;
+            }
+        });
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_paused(left: Duration) -> Self {
+        Self {
+            deadline: watch::channel(Budget {
+                sequence: 1,
+                paused: Some(left),
+                ..Default::default()
+            })
+            .0,
+        }
     }
     /// Do not clear an unresolved episode or grant another 600s on reconnect.
     pub fn wait_availability(&self) -> Result<()> {
@@ -54,6 +77,23 @@ impl Recovery {
         b.paused
             .or_else(|| b.at.map(|at| at.saturating_duration_since(Instant::now())))
             .map(|d| d.as_millis() as u64)
+    }
+    pub fn check(&self) -> Result<()> {
+        if self
+            .deadline
+            .borrow()
+            .at
+            .is_some_and(|at| Instant::now() >= at)
+        {
+            Err(Error::RecoveryExhausted)
+        } else {
+            Ok(())
+        }
+    }
+    /// Boundary from a usable response/proof to active admission/readback work.
+    pub fn usable(&self) -> Result<()> {
+        self.resumed();
+        self.check()
     }
     pub fn episode(&self) -> Option<u64> {
         let b = *self.deadline.borrow();
@@ -109,6 +149,37 @@ impl Recovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn repeated_verified_range_cannot_forgive_an_unresolved_episode_but_new_range_can() {
+        let r = Recovery::default();
+        r.resolved_through(60000);
+        r.failed().unwrap();
+        let episode = r.episode();
+        tokio::time::advance(Duration::from_secs(599)).await;
+        r.resolved_through(60000);
+        assert_eq!(r.remaining_ms(), Some(1000));
+        assert_eq!(r.episode(), episode);
+        r.resolved_through(120000);
+        assert_eq!(r.episode(), None);
+        r.failed().unwrap();
+        assert_eq!(r.remaining_ms(), Some(600000));
+        assert_ne!(r.episode(), episode);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn usable_boundary_restores_the_original_remainder_before_work_and_stop() {
+        let r = Recovery::fixture_paused(Duration::from_secs(1));
+        tokio::time::advance(Duration::from_secs(10000)).await;
+        r.usable().unwrap();
+        assert_eq!(r.remaining_ms(), Some(1000));
+        assert_eq!(
+            r.limit(async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                Ok(())
+            })
+            .await,
+            Err(Error::RecoveryExhausted)
+        );
+    }
     #[tokio::test(start_paused = true)]
     async fn availability_pauses_but_never_refills_a_finite_gap_episode() {
         let r = Recovery::default();

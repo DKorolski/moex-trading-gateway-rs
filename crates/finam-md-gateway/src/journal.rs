@@ -48,6 +48,7 @@ pub enum Event {
     PublicationVeto,
     AvailabilityState,
     UpstreamRejected,
+    WsTransportRejected,
 }
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -58,6 +59,8 @@ pub enum CandidateStage {
 }
 #[derive(Default, Serialize)]
 pub struct Details {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ws_transport: Option<crate::service::ws_diagnostics::Diagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upstream: Option<crate::service::upstream_diagnostics::Diagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -117,6 +120,8 @@ pub struct Journal {
     veto_diagnostics: AtomicU64,
     rest_transient_diagnostics: AtomicU64,
     rest_terminal_diagnostics: AtomicU64,
+    ws_transient_diagnostics: AtomicU64,
+    ws_terminal_diagnostics: AtomicU64,
     runtime: Option<std::sync::Arc<crate::continuous::Runtime>>,
     #[cfg(test)]
     lines: std::sync::Mutex<Vec<serde_json::Value>>,
@@ -135,6 +140,8 @@ impl Journal {
             veto_diagnostics: AtomicU64::new(0),
             rest_transient_diagnostics: AtomicU64::new(0),
             rest_terminal_diagnostics: AtomicU64::new(0),
+            ws_transient_diagnostics: AtomicU64::new(0),
+            ws_terminal_diagnostics: AtomicU64::new(0),
             runtime: None,
             #[cfg(test)]
             lines: std::sync::Mutex::new(Vec::new()),
@@ -189,7 +196,13 @@ impl Journal {
     /// Repeated recoverable controls cannot exhaust rejecting-branch diagnostics.
     /// Suppression allocates no sequence number and does not alter retry policy.
     pub fn emit_bounded(&self, event: Event, generation: u64, details: Details) -> Result<()> {
-        let budget = if event == Event::RestResyncRejected || event == Event::UpstreamRejected {
+        let budget = if event == Event::WsTransportRejected {
+            if details.ws_transport.as_ref().is_some_and(|d| d.retryable) {
+                &self.ws_transient_diagnostics
+            } else {
+                &self.ws_terminal_diagnostics
+            }
+        } else if event == Event::RestResyncRejected || event == Event::UpstreamRejected {
             if details.rest_resync.as_ref().is_some_and(|d| d.retryable)
                 || details.upstream.as_ref().is_some_and(|d| d.retryable)
             {

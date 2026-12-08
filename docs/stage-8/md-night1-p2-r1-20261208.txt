@@ -1,0 +1,90 @@
+FINAM NIGHT-1 — focused P2 R1 SOURCE CANDIDATE, 08.12.2026 МСК
+
+Baseline: accepted reference-only source
+3c03df754774b38a9f1fc147e0ef7a2d6bd832bf.
+Предыдущий SOURCE ACCEPT WITH OPEN P2 не переносится автоматически на новый
+commit. Нужен focused SOURCE review, затем exact Linux release.
+
+P2-01 — два конкретных recovery boundary
+
+M1 использует два экземпляра прежнего Recovery: subscription/transport
+command и data/resync command. Это task-local учёт, не новая persistent
+схема. Оба сохраняют границу600 и паузу external availability. Повторный
+overlap или proof уже проверенного CLOSED range не закрывает subscription.
+Recovery.resolved_through учитывает только новый полностью проверенный end;
+реальный canonical append остаётся data progress. Такой progress никогда
+сам по себе не прощает недоставленный HANDSHAKE/SUBSCRIBE.
+
+Возврат usable REST/WS proof вызывает Recovery.usable() до admission,
+canonical write и CAS/readback; первоначальный remaining не выдаётся заново.
+Дополнительный check перед/после publication/commit не позволяет позднему
+ответу завершиться успешным lifecycle при истёкшем active budget.
+Network request timeouts, heartbeat/backoff и класс ошибок не расширялись.
+
+Actual Rust gates: small paused remainder150ms → real REST/proof → задержанный
+pre-CAS barrier → RecoveryExhausted, без canonical append; отдельно STOP
+во время этого barrier. M1 и M10 проверяются по production callers.
+У orderly terminal containment и failed main outcome разные predicates:
+terminal attempt может быть orderly=true с durable RecoveryExhausted HOLD;
+это не превращает исходный Err в successful main process.
+
+Actual M1 worker выполняет повторный exact REST overlap и отдельно повторный
+CLOSED chunk без HANDSHAKE до конечного exhaustion. Wall clock/source cut
+заморожен только cfg(test), monotonic budget продолжается. После начального
+fixture seed prefix не растёт, subscription/READY отсутствуют. Отдельный
+actual REST backfill gate подтверждает: новый append очищает data episode,
+но сохраняет ещё unresolved subscription episode. Никакого LIVE credit.
+
+P2-02 — независимые факты OBS-2
+
+Offline view показывает M1 market readiness, M10 accounting current/status/
+holds/frontier и consumer caught-up раздельно. M10 HOLD/DUE/UNKNOWN либо
+NOT_OBSERVED не даёт общей зелёной summary. Current без обязательного status
+или при effective HOLD также не даёт GREEN. Сохранены process/observation
+freshness, explicit cut и live_credit=false. Это display-only helper;
+нового общего source gate consumer не добавлено.
+
+P2-03 — владелец transitions и physical generation
+
+У M1 один Wait на lifetime worker, передаваемый в iteration; sequence больше
+не начинается заново и outer dedup не подавляет WAIT→OBSERVING→тот же WAIT.
+Subscription и data budgets/episode IDs показываются отдельно. Дедупликация
+не скрывает смену budget episode; remaining — timestamped transition sample.
+CalendarReady, UpstreamRejected и прочие auxiliary события не переписывают
+generation физического соединения. Actual cached-Schedule503 при живом WS
+проверен: generation, last_ws_generation, READY и connection count прежние.
+Этот local gate не является Linux OS identity/market health qualification.
+
+P2-04 — фактические WS transport diagnostics
+
+Новый локальный модуль service/ws_diagnostics.rs используется непосредственно
+в production connect/read/write/close rejecting callers, до потери error.
+Поля только typed stage/category/IO kind, безопасный raw OS code, HTTP
+status, numeric close code, connection/shared auth generations и retryability.
+Нет URL, credential headers, provider Display/source text, raw frame/body
+или close reason. Отдельные бюджеты16 transient +16 terminal на instrument/
+process не расходуют parser/canonical diagnostic caps.
+
+Actual loopback callers покрывают refused connect; HTTP503/401/501 upgrade;
+invalid TLS; bounded connect timeout; reset/EOF read; normal/policy close;
+write на закрытом socket и missing PONG. Только cap-stress часть использует
+готовые typed ConnectionClosed futures, что явно отделено от real socket I/O.
+Pure socket_error/close_error allowlist остаётся побайтово прежним.
+Unknown, TLS, policy close, binding/numeric/parser и broker14 strict.
+
+Границы и evidence
+
+Source gates — локальные macOS ARM64 + owned Redis7.0.15/DB15 с AOF.
+Каждый final RESULT содержит exact staged source tree, Cargo.lock SHA,
+toolchain/command и hash фактически запущенного local test executable.
+Это Mach-O, не Linux/amd64 production ELF. Полная numerical/consumer
+qualification и очередной суточный soak не выполняются.
+
+Canonical Lua/publication/Slot/Store/Plan validation, auth/REST allowlist,
+numerical kernels и отдельный consumer969 не изменены. Режим receipt,
+LIVE2s, recovery600, календарные ограничения и STOP guards не ослаблены.
+Работающий gateway9b/VPS/Redis/ACL/calendar/consumer/DB0/orders не менялись;
+SSH и FINAM production API не вызывались. Никаких ACK/START/init/enable.
+N11 operational continuation остаётся DEFERRED, N12 ALOR comparison OPEN;
+исторические verdicts/root-cause boundaries и отдельный OPS-1 сохранены.
+Результат local/synthetic source tests даёт 0 clean sessions и0 LIVE credit.

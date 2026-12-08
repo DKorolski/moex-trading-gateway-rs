@@ -11,12 +11,19 @@ use serde::{Deserialize, Serialize};
 pub(crate) struct Clock {
     #[cfg(test)]
     anchor: Option<(i64, tokio::time::Instant)>,
+    #[cfg(test)]
+    frozen: bool,
 }
 impl Clock {
     pub(crate) fn now(&self) -> i64 {
         #[cfg(test)]
         if let Some((wall, mono)) = self.anchor {
-            return wall + mono.elapsed().as_millis() as i64;
+            return wall
+                + if self.frozen {
+                    0
+                } else {
+                    mono.elapsed().as_millis() as i64
+                };
         }
         chrono::Utc::now().timestamp_millis()
     }
@@ -24,6 +31,14 @@ impl Clock {
     pub(crate) fn fixture(wall: i64) -> Self {
         Self {
             anchor: Some((wall, tokio::time::Instant::now())),
+            frozen: false,
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn frozen(wall: i64) -> Self {
+        Self {
+            anchor: Some((wall, tokio::time::Instant::now())),
+            frozen: true,
         }
     }
 }
@@ -75,6 +90,8 @@ pub struct Observation {
     pub active_gap_remaining_ms: Option<u64>,
     pub transition_sequence: u64,
     pub gap_episode_id: Option<u64>,
+    pub active_subscription_remaining_ms: Option<u64>,
+    pub subscription_episode_id: Option<u64>,
     pub shared_auth_generation: u64,
 }
 #[derive(Default)]
@@ -83,6 +100,7 @@ pub(crate) struct Wait {
     episode: u64,
     authority_key: Option<(Option<String>, Option<(i64, i64)>, Option<i64>)>,
     last_auth_generation: u64,
+    last_budget_episodes: Option<(Option<u64>, Option<u64>)>,
 }
 impl Wait {
     pub(crate) fn emit(
@@ -93,6 +111,49 @@ impl Wait {
         error: Option<Error>,
         authority: Authority,
         recovery: &crate::recovery::Recovery,
+        auth_generation: u64,
+    ) -> Result<()> {
+        self.emit_commands(
+            j,
+            tf,
+            generation,
+            error,
+            authority,
+            recovery,
+            None,
+            auth_generation,
+        )
+    }
+    pub(crate) fn emit_m1(
+        &mut self,
+        j: &Journal,
+        generation: u64,
+        error: Option<Error>,
+        authority: Authority,
+        data: &crate::recovery::Recovery,
+        subscription: &crate::recovery::Recovery,
+        auth_generation: u64,
+    ) -> Result<()> {
+        self.emit_commands(
+            j,
+            60,
+            generation,
+            error,
+            authority,
+            data,
+            Some(subscription),
+            auth_generation,
+        )
+    }
+    fn emit_commands(
+        &mut self,
+        j: &Journal,
+        tf: u32,
+        generation: u64,
+        error: Option<Error>,
+        authority: Authority,
+        recovery: &crate::recovery::Recovery,
+        subscription: Option<&crate::recovery::Recovery>,
         auth_generation: u64,
     ) -> Result<()> {
         let state = match error {
@@ -120,9 +181,11 @@ impl Wait {
             authority.interval,
             authority.received_at_ms,
         );
+        let episodes = (recovery.episode(), subscription.and_then(|r| r.episode()));
         if self.last != Some(key)
             || self.authority_key.as_ref() != Some(&authority_key)
             || self.last_auth_generation != auth_generation
+            || self.last_budget_episodes != Some(episodes)
         {
             self.episode = self.episode.checked_add(1).ok_or(Error::Range)?;
             j.emit(
@@ -137,6 +200,9 @@ impl Wait {
                         active_gap_remaining_ms: recovery.remaining_ms(),
                         transition_sequence: self.episode,
                         gap_episode_id: recovery.episode(),
+                        active_subscription_remaining_ms: subscription
+                            .and_then(|r| r.remaining_ms()),
+                        subscription_episode_id: subscription.and_then(|r| r.episode()),
                         shared_auth_generation: auth_generation,
                     }),
                     ..Default::default()
@@ -145,6 +211,7 @@ impl Wait {
             self.last = Some(key);
             self.authority_key = Some(authority_key);
             self.last_auth_generation = auth_generation;
+            self.last_budget_episodes = Some(episodes);
         }
         Ok(())
     }

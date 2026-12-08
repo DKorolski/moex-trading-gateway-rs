@@ -14,6 +14,7 @@ pub(super) struct Controls {
     pub hang_history: AtomicBool,
     pub control_only: AtomicBool,
     pub suppress_data: AtomicBool,
+    pub no_handshake: AtomicBool,
     pub down_symbol: Mutex<Option<String>>,
     pub requests: AtomicUsize,
     pub schedule: Mutex<Option<Value>>,
@@ -58,7 +59,7 @@ fn schedule(base: i64) -> Value {
         {"type":"CLOSED","interval":{"start_time":iso(previous+600000),"end_time":iso(base+600000)}},
         {"type":"CORE_TRADING","interval":{"start_time":iso(base+600000),"end_time":iso(base+3600000)}}]})
 }
-async fn setup(name: &str) -> (Fixture, Arc<Config>, Arc<Journal>, i64) {
+pub(super) async fn setup(name: &str) -> (Fixture, Arc<Config>, Arc<Journal>, i64) {
     let base = crate::m10::calendar::day_start(Utc::now().timestamp_millis()).unwrap() + 3600000;
     let f = Fixture::start_with_clock(crate::availability::Clock::fixture(base)).await;
     f.state.night.enabled.store(true, Ordering::SeqCst);
@@ -71,7 +72,7 @@ async fn setup(name: &str) -> (Fixture, Arc<Config>, Arc<Journal>, i64) {
     let j = Arc::new(Journal::new(c.run_id.clone(), ShadowInstrument::Imoexf));
     (f, Arc::new(c), j, base)
 }
-async fn until(j: &Journal, predicate: impl Fn(&Value) -> bool) {
+pub(super) async fn until(j: &Journal, predicate: impl Fn(&Value) -> bool) {
     let began = std::time::Instant::now();
     loop {
         if j.fixture_lines().iter().any(&predicate) {
@@ -86,7 +87,7 @@ async fn until(j: &Journal, predicate: impl Fn(&Value) -> bool) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
-async fn jump(seconds: u64) {
+pub(super) async fn jump(seconds: u64) {
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(seconds)).await;
     for _ in 0..10 {
@@ -94,7 +95,7 @@ async fn jump(seconds: u64) {
     }
     tokio::time::resume();
 }
-async fn seed_previous(
+pub(super) async fn seed_previous(
     f: &Fixture,
     c: &Config,
     j: &Journal,

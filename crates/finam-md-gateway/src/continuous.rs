@@ -468,7 +468,19 @@ impl Runtime {
             .to_owned();
         let count = line.event_counts.entry(name).or_default();
         *count = count.saturating_add(1);
-        line.generation = generation;
+        // Auxiliary refresh/reject events are not physical socket transitions.
+        if generation > 0
+            && !matches!(
+                event,
+                Event::CalendarReady
+                    | Event::UpstreamRejected
+                    | Event::RestResyncRejected
+                    | Event::CandidateDiverged
+                    | Event::PublicationVeto
+            )
+        {
+            line.generation = generation;
+        }
         match event {
             Event::AvailabilityState => {
                 if let Some(a) = &d.availability {

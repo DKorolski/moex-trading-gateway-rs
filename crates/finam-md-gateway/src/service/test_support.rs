@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 mod continuous;
 mod continuous_r1;
 mod night;
+mod p2;
 mod process;
 mod resilience;
 mod rest_resync;
@@ -251,11 +252,12 @@ impl Wire {
             }],
         })
     }
-    pub(super) async fn connect(&self) -> Result<Socket> {
+    pub(super) async fn connect(
+        &self,
+    ) -> std::result::Result<Socket, tokio_tungstenite::tungstenite::Error> {
         tokio_tungstenite::connect_async(&self.ws_origin)
             .await
             .map(|x| x.0)
-            .map_err(socket_error)
     }
 }
 
@@ -766,6 +768,10 @@ async fn ws_peer(socket: TcpStream, state: Arc<State>) {
         }
     }
     let _peer = Peer(state.clone());
+    if state.night.no_handshake.load(Ordering::SeqCst) {
+        while let Some(Ok(_)) = ws.next().await {}
+        return;
+    }
     ws.send(Message::Text(
         r#"{"type":"EVENT","eventInfo":{"event":"HANDSHAKE_SUCCESS"}}"#.into(),
     ))

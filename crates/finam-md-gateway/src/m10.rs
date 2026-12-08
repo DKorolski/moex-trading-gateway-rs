@@ -76,12 +76,31 @@ pub(crate) async fn run(
     i: ShadowInstrument,
     j: Arc<Journal>,
     coverage: watch::Receiver<Option<Coverage>>,
+    stop: watch::Receiver<bool>,
+) -> Result<()> {
+    run_recovering(
+        c,
+        upstream,
+        i,
+        j,
+        coverage,
+        stop,
+        crate::recovery::Recovery::default(),
+    )
+    .await
+}
+pub(crate) async fn run_recovering(
+    c: Arc<Config>,
+    upstream: Arc<Upstream>,
+    i: ShadowInstrument,
+    j: Arc<Journal>,
+    coverage: watch::Receiver<Option<Coverage>>,
     mut stop: watch::Receiver<bool>,
+    recovery: crate::recovery::Recovery,
 ) -> Result<()> {
     if c.continuous.is_some() != j.runtime().is_some() {
         return Err(Error::Config);
     }
-    let recovery = crate::recovery::Recovery::default();
     let mut calendar = None;
     let mut store_cache = None;
     let mut waiting = crate::availability::Wait::default();
@@ -141,6 +160,7 @@ pub(crate) async fn run(
                             return Err(Error::CalendarVeto);
                         }
                     }
+                    recovery.usable()?;
                     store.append_session(&Session::Plan(p.clone())).await?;
                     j.emit(
                         Event::SessionStarted,
@@ -165,6 +185,7 @@ pub(crate) async fn run(
                     return Ok(());
                 }
                 let slots = store.day_slots(&plan).await?;
+                recovery.usable()?;
                 let eod = Eod::build(plan, slots, chrono::Utc::now().timestamp_millis())?;
                 store.append_session(&Session::Eod(eod.clone())).await?;
                 // Reread/cross-validate before reporting accounted, never on timer alone.
@@ -198,9 +219,17 @@ pub(crate) async fn run(
             if !j.permits(600, label, label + 600000)? {
                 return Err(Error::CalendarVeto);
             }
-            let (candidate, current, revised) =
-                prepare_candidate(&upstream, store, &plan, label, &coverage, &j, &mut pending)
-                    .await?;
+            let (candidate, current, revised) = prepare_candidate_recovering(
+                &upstream,
+                store,
+                &plan,
+                label,
+                &coverage,
+                &j,
+                &mut pending,
+                &recovery,
+            )
+            .await?;
             if revised > 0 {
                 j.emit(
                     Event::RevisionObserved,
@@ -216,7 +245,9 @@ pub(crate) async fn run(
             if !upstream.authorization_alive(upstream.now()) {
                 return Err(Error::AuthUnavailable);
             }
+            recovery.check()?;
             let outcome = store.commit_slot(&candidate, &plan, current).await?;
+            recovery.check()?;
             // commit_slot returned only after exact retained prefix/readback checks.
             pending = PendingInventory::default();
             if outcome != Published::ExactDuplicate {
@@ -303,6 +334,7 @@ pub(crate) async fn run(
 /// One finite preparation attempt. A divergent attempt is discarded completely;
 /// the caller's existing 600s Recovery rebuilds it, with STOP racing the attempt.
 /// No retained decode/Plan/hash/Slot validation errors are made retryable here.
+#[cfg(test)]
 pub(crate) async fn prepare_candidate(
     upstream: &Upstream,
     store: &Store,
@@ -311,6 +343,28 @@ pub(crate) async fn prepare_candidate(
     coverage: &watch::Receiver<Option<Coverage>>,
     journal: &Journal,
     pending: &mut PendingInventory,
+) -> Result<(Slot, crate::publication::Inventory, usize)> {
+    prepare_candidate_recovering(
+        upstream,
+        store,
+        plan,
+        label,
+        coverage,
+        journal,
+        pending,
+        &crate::recovery::Recovery::default(),
+    )
+    .await
+}
+async fn prepare_candidate_recovering(
+    upstream: &Upstream,
+    store: &Store,
+    plan: &Plan,
+    label: i64,
+    coverage: &watch::Receiver<Option<Coverage>>,
+    journal: &Journal,
+    pending: &mut PendingInventory,
+    recovery: &crate::recovery::Recovery,
 ) -> Result<(Slot, crate::publication::Inventory, usize)> {
     let initial = store.source.inventory(label, label + 600000).await?;
     pending.observe(plan, label, &initial)?;
@@ -321,6 +375,7 @@ pub(crate) async fn prepare_candidate(
             .as_ref()
             .is_some_and(|p| p.supports(label, &initial.rows, upstream.now()))
     {
+        recovery.usable()?;
         Slot::build(
             plan,
             label,
@@ -337,6 +392,7 @@ pub(crate) async fn prepare_candidate(
         let raw = upstream
             .history_observed(plan.instrument, &grant.token, &request, journal)
             .await?;
+        recovery.usable()?;
         let metadata = crate::service::upstream_diagnostics::history_metadata(&raw);
         Slot::rest(plan, label, raw, upstream.now()).map_err(|e| {
             crate::service::upstream_diagnostics::admission(
@@ -353,6 +409,7 @@ pub(crate) async fn prepare_candidate(
         })?
     };
     let current = store.source.inventory(label, label + 600000).await?;
+    recovery.check()?;
     pending.observe(plan, label, &current)?;
     let divergence = if initial.tokens != current.tokens {
         Some(crate::journal::CandidateStage::InventoryReread)
