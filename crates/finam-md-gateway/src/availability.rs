@@ -81,7 +81,8 @@ pub struct Observation {
 pub(crate) struct Wait {
     last: Option<(State, Phase, Option<Error>)>,
     episode: u64,
-    authority_key: Option<(Option<String>, Option<(i64, i64)>)>,
+    authority_key: Option<(Option<String>, Option<(i64, i64)>, Option<i64>)>,
+    last_auth_generation: u64,
 }
 impl Wait {
     pub(crate) fn emit(
@@ -112,8 +113,17 @@ impl Wait {
             None => State::Observing,
         };
         let key = (state, authority.phase, error);
-        let authority_key = (authority.schedule_sha256.clone(), authority.interval);
-        if self.last != Some(key) || self.authority_key.as_ref() != Some(&authority_key) {
+        // Same Schedule body can be revalidated with a later real collection
+        // time. Do not retain its old expiry indefinitely in the status cache.
+        let authority_key = (
+            authority.schedule_sha256.clone(),
+            authority.interval,
+            authority.received_at_ms,
+        );
+        if self.last != Some(key)
+            || self.authority_key.as_ref() != Some(&authority_key)
+            || self.last_auth_generation != auth_generation
+        {
             self.episode = self.episode.checked_add(1).ok_or(Error::Range)?;
             j.emit(
                 Event::AvailabilityState,
@@ -134,6 +144,7 @@ impl Wait {
             )?;
             self.last = Some(key);
             self.authority_key = Some(authority_key);
+            self.last_auth_generation = auth_generation;
         }
         Ok(())
     }
@@ -193,5 +204,28 @@ mod tests {
         assert!(cal.closed_m1(base, base + 60000, at.timestamp_millis()));
         assert!(!cal.closed_m1(base + 600000, base + 660000, at.timestamp_millis()));
         assert!(!cal.closed_m1(base, base + 60000, at.timestamp_millis() + 86400001));
+        let j = Journal::new(
+            "authority-cache-fixture".into(),
+            broker_finam::ShadowInstrument::Imoexf,
+        );
+        let r = crate::recovery::Recovery::default();
+        let mut wait = Wait::default();
+        let old = Authority::at(Some(&cal), at.timestamp_millis());
+        wait.emit(&j, 60, 1, None, old.clone(), &r, 1).unwrap();
+        let mut refreshed = old.clone();
+        refreshed.received_at_ms = old.received_at_ms.map(|v| v + 900000);
+        refreshed.valid_until_ms = old.valid_until_ms.map(|v| v + 900000);
+        wait.emit(&j, 60, 1, None, refreshed.clone(), &r, 1)
+            .unwrap();
+        wait.emit(&j, 60, 1, None, refreshed.clone(), &r, 1)
+            .unwrap();
+        assert_eq!(j.fixture_lines().len(), 2);
+        wait.emit(&j, 60, 1, None, refreshed.clone(), &r, 2)
+            .unwrap();
+        assert_eq!(j.fixture_lines().len(), 3);
+        assert_eq!(
+            j.fixture_lines()[2]["details"]["availability"]["authority"]["valid_until_ms"],
+            refreshed.valid_until_ms.unwrap()
+        );
     }
 }
