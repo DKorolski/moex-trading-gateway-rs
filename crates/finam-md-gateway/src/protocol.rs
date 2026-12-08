@@ -51,8 +51,12 @@ pub enum FrameKind {
 }
 /// Only closed enums, lengths and match flags; no provider strings/raw frames,
 /// auth data, subscription keys or their potentially sensitive contents.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Diagnostic {
+    pub broker_error_surface: Option<BrokerSurface>,
+    pub frame_sha256: Option<String>,
+    pub broker_code: Option<i32>,
+    pub connection_age_ms: Option<u64>,
     pub stage: Stage,
     pub reason: Reason,
     pub frame_kind: FrameKind,
@@ -70,6 +74,10 @@ impl Diagnostic {
         error: Error,
     ) -> Self {
         Self {
+            broker_error_surface: None,
+            frame_sha256: None,
+            broker_code: None,
+            connection_age_ms: None,
             stage,
             reason,
             frame_kind,
@@ -92,6 +100,12 @@ impl Diagnostic {
 pub struct Rejection {
     pub error: Error,
     pub diagnostic: Diagnostic,
+}
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum BrokerSurface {
+    ErrorEnvelope,
+    ErrorInfo,
 }
 #[derive(serde::Deserialize)]
 struct Flag {
@@ -146,7 +160,10 @@ impl Protocol {
     ) -> std::result::Result<Observed, Rejection> {
         let reject = |stage, reason, error| Rejection {
             error,
-            diagnostic: Diagnostic::new(stage, reason, FrameKind::Text, text.len(), error),
+            diagnostic: Diagnostic {
+                frame_sha256: Some(crate::digest(text.as_bytes())),
+                ..Diagnostic::new(stage, reason, FrameKind::Text, text.len(), error)
+            },
         };
         if text.len() > 256 * 1024 {
             return Err(reject(Stage::Envelope, Reason::TooLarge, Error::Protocol));
@@ -156,7 +173,21 @@ impl Protocol {
         )
         .map_err(|_| reject(Stage::Envelope, Reason::EnvelopeShape, Error::Protocol))?;
         if e.envelope_type == "ERROR" || e.error_info.as_ref().is_some_and(|v| !v.is_null()) {
-            return Err(reject(Stage::Control, Reason::BrokerError, Error::Protocol));
+            let mut r = reject(Stage::Control, Reason::BrokerError, Error::Protocol);
+            r.diagnostic.broker_error_surface = Some(if e.envelope_type == "ERROR" {
+                BrokerSurface::ErrorEnvelope
+            } else {
+                BrokerSurface::ErrorInfo
+            });
+            r.diagnostic.broker_code = e
+                .error_info
+                .as_ref()
+                .and_then(|v| v.get("code"))
+                .and_then(serde_json::Value::as_i64)
+                .and_then(|n| i32::try_from(n).ok());
+            // No published mapping establishes that arbitrary WS error codes
+            // mean maintenance. Unknown control errors remain fail-closed.
+            return Err(r);
         }
         if e.envelope_type == "EVENT" {
             return match e

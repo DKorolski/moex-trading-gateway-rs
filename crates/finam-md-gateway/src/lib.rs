@@ -1,5 +1,6 @@
 //! Independent MD-only M1/M10 source. No model, paper runtime, orders or deployment.
 pub mod auth;
+mod availability;
 pub mod config;
 pub mod continuous;
 pub mod journal;
@@ -16,6 +17,8 @@ pub enum Error {
     InputFile,
     Clock,
     AuthUnavailable,
+    /// Positively classified external availability, never a data/security error.
+    UpstreamUnavailable,
     AuthBinding,
     AuthLifetime,
     Connect,
@@ -47,6 +50,7 @@ impl Error {
         matches!(
             self,
             Self::AuthUnavailable
+                | Self::UpstreamUnavailable
                 | Self::Connect
                 | Self::Read
                 | Self::Send

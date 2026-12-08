@@ -4,6 +4,7 @@ mod disk;
 pub(crate) mod fence;
 mod maintenance;
 mod operations;
+mod startup;
 pub use operations::{export_day, rewrite};
 #[cfg(test)]
 pub(crate) mod focused;
@@ -54,6 +55,8 @@ struct Attempt {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Line {
+    #[serde(default)]
+    availability: Option<crate::availability::Observation>,
     phase: String,
     generation: u64,
     auth_generation: Option<u64>,
@@ -154,16 +157,31 @@ pub(crate) fn instance_token(c: &Config) -> Result<String> {
 }
 impl Runtime {
     pub(crate) async fn open(c: &Config, instance: String) -> Result<Arc<Self>> {
+        let mut trace = startup::Trace::new(&instance);
+        let result = Self::open_traced(c, instance, &mut trace).await;
+        trace.finish(result.as_ref().err().copied());
+        result
+    }
+    async fn open_traced(
+        c: &Config,
+        instance: String,
+        trace: &mut startup::Trace,
+    ) -> Result<Arc<Self>> {
+        trace.stage(startup::Stage::Configuration);
         c.validate()?;
+        trace.stage(startup::Stage::WriterLock);
         let disk = disk::Disk::lock(c, false)?;
+        trace.stage(startup::Stage::LocalGuards);
         if maintenance::blocked(&disk)? || operations::blocked(&disk)? || operator_pending(&disk)? {
             return Err(Error::LifecycleHold);
         }
+        trace.stage(startup::Stage::CalendarPolicy);
         let policy = veto::Policy::load(c, now())?;
         accept_policy(&disk, &policy)?;
         if policy.disconnect(now()) {
             return Err(Error::CalendarVeto);
         }
+        trace.stage(startup::Stage::DescriptorAndHolds);
         let descriptor = data::read_descriptor(c, &disk)?;
         let holds: BTreeMap<String, Hold> = if disk.exists("holds.json")? {
             disk.read("holds.json")?
@@ -184,6 +202,7 @@ impl Runtime {
         let mut prior = BTreeMap::new();
         let mut prior_epoch = Some(format!("{}:init", descriptor.nonce));
         if disk.exists("attempt.json")? {
+            trace.stage(startup::Stage::PriorTerminal);
             let a: Attempt = disk.read("attempt.json")?;
             if a.schema != "finam.md.continuous-attempt.v1"
                 || a.phase != "terminal"
@@ -192,12 +211,16 @@ impl Runtime {
             {
                 return Err(Error::LifecycleHold);
             }
+            // One bounded durable predecessor. Never replace the only prior
+            // terminal evidence with OPENING before this fsync/readback succeeds.
+            startup::preserve(&disk, &a)?;
             prior = a.points;
             prior_epoch = a.epoch;
         }
         let had_attempt = disk.exists("attempt.json")?;
         // Durable OPENING precedes the first Redis/network await. A killed
         // startup is not silently reclassified as the last clean invocation.
+        trace.stage(startup::Stage::DurableOpening);
         disk.write(
             "attempt.json",
             &Attempt {
@@ -212,7 +235,9 @@ impl Runtime {
             },
             true,
         )?;
+        trace.stage(startup::Stage::RedisDescriptor);
         data::check_descriptor(c, &disk).await?;
+        trace.stage(startup::Stage::RedisIdentity);
         let mut conn = data::connection(c).await?;
         let started = data::get(&mut conn, &format!("{}:started", c.prefix())).await?;
         if started.as_ref().is_some_and(|v| v != &descriptor.nonce)
@@ -229,7 +254,9 @@ impl Runtime {
         } else if raw_floor.is_some() {
             return Err(Error::LifecycleHold);
         }
+        trace.stage(startup::Stage::RetainedAuthority);
         data::validate_prior(c, &prior).await?;
+        trace.stage(startup::Stage::WriteEpoch);
         let epoch = data::get(&mut conn, &format!("{}:write-epoch", c.prefix())).await?;
         if epoch.is_none() || epoch != prior_epoch {
             return Err(Error::LifecycleHold);
@@ -258,6 +285,7 @@ impl Runtime {
             );
             frontiers.insert(key.clone(), data::get(&mut conn, &key).await?);
         }
+        trace.stage(startup::Stage::CanonicalAudit);
         let checked = data::audit(c).await?;
         let floors = data::floors(c, &mut conn).await?;
         let mut lines = BTreeMap::new();
@@ -330,6 +358,7 @@ impl Runtime {
             #[cfg(test)]
             before_resource_read: fence::TestBarrier::default(),
         });
+        trace.stage(startup::Stage::DurableRunning);
         runtime.disk.write(
             "attempt.json",
             &Attempt {
@@ -345,6 +374,7 @@ impl Runtime {
             true,
         )?;
         // Filesystem RUNNING is durable before this marker or any upstream work.
+        trace.stage(startup::Stage::StartedMarker);
         let _: Option<String> = tokio::time::timeout(
             std::time::Duration::from_secs(3),
             redis::cmd("SET")
@@ -363,6 +393,7 @@ impl Runtime {
         {
             return Err(Error::LifecycleHold);
         }
+        trace.stage(startup::Stage::FinalValidation);
         runtime.validate_live().await?;
         runtime.snapshot()?;
         Ok(runtime)
@@ -439,6 +470,21 @@ impl Runtime {
         *count = count.saturating_add(1);
         line.generation = generation;
         match event {
+            Event::AvailabilityState => {
+                if let Some(a) = &d.availability {
+                    use crate::availability::State;
+                    if a.state != State::Observing
+                        || !matches!(line.phase.as_str(), "READY" | "ACCOUNTING")
+                    {
+                        line.phase = serde_json::to_value(a.state)
+                            .map_err(|_| Error::LogWrite)?
+                            .as_str()
+                            .ok_or(Error::LogWrite)?
+                            .to_owned();
+                    }
+                    line.availability = Some(a.clone());
+                }
+            }
             Event::Start
             | Event::WsConnecting
             | Event::TransportLost
@@ -823,6 +869,20 @@ pub fn inspect(c: &Config) -> Result<serde_json::Value> {
             value["lines"][name]["recent_ws_data"] = data_fresh.into();
             value["lines"][name]["fresh_ws_data"] =
                 (ready && data_fresh && line.last_ws_generation == Some(line.generation)).into();
+            let authority = line.availability.as_ref().map(|a| &a.authority);
+            let trading = authority.is_some_and(|a| {
+                matches!(
+                    a.phase,
+                    crate::availability::Phase::Trading | crate::availability::Phase::Auction
+                ) && a.valid_until_ms.is_some_and(|at| now() < at)
+                    && a.interval
+                        .is_some_and(|(from, to)| from <= now() && now() < to)
+            });
+            value["lines"][name]["market_ready"] = (ready
+                && data_fresh
+                && trading
+                && line.last_ws_generation == Some(line.generation))
+            .into();
             let lane = name.split_once(':').map(|(lane, _)| lane).unwrap_or("");
             let schedule_known = s.schedule.get(lane).is_some_and(|(phase, at)| {
                 ["trading", "quiet", "auction"].contains(&phase.as_str())
@@ -866,6 +926,12 @@ pub fn inspect(c: &Config) -> Result<serde_json::Value> {
     value["exchange_disconnect_required"] =
         policy.as_ref().is_ok_and(|p| p.disconnect(now())).into();
     value["status_fresh"] = fresh.into();
+    value["process_health"] = if alive && fresh {
+        "ALIVE_CURRENT_STATUS"
+    } else {
+        "NOT_CURRENT"
+    }
+    .into();
     value["readiness_proven"] = false.into(); // per-line facts must be assessed separately
     value["server_validation"] = "NOT_RUN_FILE_ONLY".into();
     value["maintenance_pending"] = maintenance::blocked(&disk)?.into();

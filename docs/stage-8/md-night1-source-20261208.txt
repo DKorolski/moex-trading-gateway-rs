@@ -1,0 +1,114 @@
+FINAM MD — NIGHT-1 focused source candidate, 08.12.2026 МСК
+
+Основание: NIGHT-1 R1, reviewer bundle SHA256
+fc083622ece76d86f1abe377062fa93e2781513cbd978294c010cbff9df8e229.
+Baseline — принятый и работающий MD9b:
+9b0fd7d491d5a8937bed35130167eac29a562c11.
+Это source candidate, не SOURCE/RELEASE/DEPLOYMENT ACCEPT.
+
+1. Поведение
+
+M1 и M10 отдельно различают WAIT_SESSION, WAIT_SCHEDULE,
+WAIT_AUTH_REFRESH, WAIT_UPSTREAM, RECOVERING и OBSERVING.
+Состояния имеют authority hash, actual interval/expiry, connection/shared
+auth generation, transition sequence и оставшийся budget gap episode.
+Глобальный календарный veto/expiry/disconnect остаётся отдельной authority.
+
+Пригодный Schedule проверяется прежним Calendar::admit/fresh (24h).
+Кеш разделён по инструментам; успешный refresh — прежние 900s, неуспешная
+конечная попытка — не чаще 5s. Только явные CLOSED/CLEARING интервалы
+разрешают не запрашивать полностью закрытый M1 chunk без known overlap.
+Непокрытая область или устаревший Schedule — UNKNOWN, не QUIET.
+Часы 03–07, weekday/consumer calendar и synthetic bars не используются.
+
+External availability wait не является новым 600s command episode.
+Приостановленный unresolved gap сохраняет remaining budget и episode ID;
+последующие ошибки конечного recovery не выдают новый budget.
+Реальный прогресс — принятый canonical append или полностью проверенный
+запрошенный диапазон, включая отсутствие known loss; не новый socket/AUTH.
+Quiet transport stability после resync/subscription сохраняется, но не
+означает свежесть рынка. Числа recovery600s и LIVE2s не меняются.
+
+Прежний токен после verified expiry не используется. Выдача/проверка нового
+same-identity grant разрешает обычное продолжение без ACK. Binding drift,
+readonly/permissions, неверный expiry, clock rollback остаются blockers.
+
+READY требует subscription binding, завершённый resync и свежий проверенный
+WS input текущего соединения внутри подтверждённого trading/auction.
+WS exact duplicate после REST считается наблюдением реального потока, но
+сохранённый REST record не становится WS, не переписывается и не получает
+LIVE credit. Revision/veto сами по себе не создают READY. После aging или
+выхода из торговой фазы линия возвращается к OBSERVING.
+
+2. Закрытая error policy
+
+GET/auth: только HTTP408/429/500/502/503/504, доказанный socket connect
+(refused/reset/aborted/timed-out/not-connected) и headerless timeout.
+Partial body, decode, identity, unknown transport и прочие validation errors
+не становятся availability. HTTP401/403 — auth binding, не maintenance.
+TLS проверяется штатным клиентом; invalid TLS не retryable.
+
+WS: normal/going-away/abnormal/restart/again/server-error close и EOF,
+доказанный temporary socket, разрешённые HTTP статусы, heartbeat timeout.
+Unknown broker ERROR, policy close, binding/numeric/range/parser errors
+остаются strict. Broker code14 НЕ объявлен maintenance. Точная историческая
+причина USDRUBF/RI/IMOEXF этим source не устанавливается.
+Heartbeat intervals, backoff array/jitter и finite request timeout прежние.
+
+3. Диагностика и наблюдаемость
+
+WS rejecting branches: numeric broker code, ERROR-envelope/error_info,
+frame length/hash, stage/reason и connection/shared auth generations.
+REST-resync: прежние typed evidence плюс bounded flags и IO kinds/codes.
+Schedule/M10 fetch/admission имеют отдельный operation/stage, request range
+где он есть, metadata/status/completeness/length/hash. Эти записи используют
+раздельные прежние caps16 transient/terminal, общий raw body не печатается.
+Auth diagnostic имеет caps16 transient +16 terminal, только fixed stage,
+generation, safe transport fields и HTTP status. Произвольные error/source
+Display, credentials, token, headers, raw WS frames не включаются.
+Transport chain ограничена 8 уровнями; неизвестный DNS/TLS subtype честно
+остаётся unknown, а не угадывается по строке.
+
+DIAG-START: не более 16 bounded stage ENTER + terminal outcome на invocation;
+cancellation/unwind различимы. До OPENING с fsync/readback сохраняются все
+поля предыдущего valid terminal attempt и SHA256 его исходного envelope
+в одном prior-terminal-attempt.json. Это bounded predecessor, не история
+всех запусков; исходный canonical/attempt format и guards не ослабляются.
+
+MD inspect отдельно показывает process health, authority и market_ready.
+scripts/finam_night_status_view.py — только offline OBS-2 projection уже
+собранных JSON: explicit cut и process identity fact, свежесть каждого
+наблюдения, отдельный consumer cursor/caught-up и source market readiness.
+Скрипт не выполняет SSH/API/Redis polling, не запускает consumer и не
+переопределяет accepted model state. ERR/SETINFO attribution не улучшалась;
+фраза «Redis без ошибок» не используется.
+
+4. Проверки и неизменные границы
+
+Реальные Rust worker/M10/pump/HTTP/Redis paths проверяются loopback fixtures.
+Test-only Clock меняет фазу synthetic source time, не доступен через
+production config/env. Ночной случай моделирует 21701s outage, обычный
+expiry, pending terminal REST/EOD и открытие при backend down. Проверки не
+равны реальной ночи, actual provider rotation, Linux native или LIVE SLA.
+
+Отдельные gates: peer isolation; оба порядка stream/gap; control-only;
+security/integrity rejects; STOP; finite exhaustion и неизменность prefix;
+startup predecessor и existing continuous fencing/hold/veto negatives.
+Локальный Redis7.0.15 собирается из официального release archive, с own
+loopback/DB15/AOF/noeviction. Production Redis и DB0 не используются.
+
+Canonical Lua, publication/record encoding, Plan validation, Slot validation,
+Store/CAS/readback и численные модели не изменены. Consumer969 остаётся
+неизменным; отдельный существующий local reader regression не переоткрывает
+его SOURCE/RELEASE. Никакого общего source READY gate consumer не добавлено.
+
+N11 фактическое продолжение production consumer после нового ELF относится
+к последующей отдельно разрешённой managed activation. Его нельзя заявлять
+по synthetic source tests. N12 exact comparable ALOR night evidence — OPEN.
+NIGHT-1 synthetic tests дают 0 clean sessions и 0 LIVE credit.
+
+Production gateway/Redis/ACL/calendar/receipt/consumer не менялись;
+FINAM production API/SSH не вызывались. OPS-1 (needrestart/OS maintenance)
+остаётся отдельным scope. Старые verdicts, unproven causes и evidence
+сохранены. Следом — focused SOURCE REVIEW; только после accept готовится
+exact Linux release. Deployment/ACK/START требуют отдельного разрешения.

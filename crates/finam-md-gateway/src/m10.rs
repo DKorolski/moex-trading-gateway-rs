@@ -17,7 +17,7 @@ pub(crate) use calendar::Plan;
 pub(crate) use slot::{Coverage, Proof, Slot};
 use std::{sync::Arc, time::Duration};
 use store::{Eod, Session, Store};
-use tokio::{sync::watch, time::Instant};
+use tokio::sync::watch;
 
 /// Exact lower bound for ONE unresolved slot, independent of retry/store caches.
 /// This is task-local evidence (at most ten tokens), not a new persisted format.
@@ -84,7 +84,7 @@ pub(crate) async fn run(
     let recovery = crate::recovery::Recovery::default();
     let mut calendar = None;
     let mut store_cache = None;
-    let mut refresh = Instant::now();
+    let mut waiting = crate::availability::Wait::default();
     let mut pending = PendingInventory::default();
     loop {
         let step = async {
@@ -95,25 +95,9 @@ pub(crate) async fn run(
                 store_cache = Some(Store::new(source, &c.prefix(), i));
             }
             let store = store_cache.as_ref().ok_or(Error::RedisUnavailable)?;
-            if calendar.is_none() || Instant::now() >= refresh {
-                let grant = upstream.grant().await?;
-                let snapshot = upstream.schedule(i, &grant.token).await?;
-                let admitted =
-                    calendar::Calendar::admit(snapshot, i, chrono::Utc::now().timestamp_millis())?;
-                j.emit(
-                    Event::CalendarReady,
-                    0,
-                    Details {
-                        timeframe_seconds: Some(600),
-                        rows: Some(admitted.days.len()),
-                        ..Default::default()
-                    },
-                )?;
-                calendar = Some(admitted);
-                refresh = Instant::now() + Duration::from_secs(900);
-            }
+            calendar = Some(upstream.calendar(i, &j, 600).await?);
             let cal = calendar.as_ref().ok_or(Error::Calendar)?;
-            let now = chrono::Utc::now().timestamp_millis();
+            let now = upstream.now();
             cal.fresh(now)?;
             if let Some(r) = j.runtime() {
                 r.schedule(i, cal.phase(now))?;
@@ -181,7 +165,7 @@ pub(crate) async fn run(
                     return Ok(());
                 }
                 let slots = store.day_slots(&plan).await?;
-                let eod = Eod::build(plan, slots, now)?;
+                let eod = Eod::build(plan, slots, chrono::Utc::now().timestamp_millis())?;
                 store.append_session(&Session::Eod(eod.clone())).await?;
                 // Reread/cross-validate before reporting accounted, never on timer alone.
                 let Some(Session::Eod(retained)) = store.session().await? else {
@@ -229,7 +213,7 @@ pub(crate) async fn run(
                     },
                 )?;
             }
-            if !upstream.authorization_alive(chrono::Utc::now().timestamp_millis()) {
+            if !upstream.authorization_alive(upstream.now()) {
                 return Err(Error::AuthUnavailable);
             }
             let outcome = store.commit_slot(&candidate, &plan, current).await?;
@@ -259,13 +243,44 @@ pub(crate) async fn run(
         let delay = match result {
             Ok(()) => {
                 recovery.progressed();
+                waiting.emit(
+                    &j,
+                    600,
+                    0,
+                    None,
+                    upstream.authority(i),
+                    &recovery,
+                    upstream.auth_generation(),
+                )?;
                 Duration::from_secs(1)
+            }
+            Err(e) if crate::availability::waiting(e) => {
+                recovery.wait_availability()?;
+                waiting.emit(
+                    &j,
+                    600,
+                    0,
+                    Some(e),
+                    upstream.authority(i),
+                    &recovery,
+                    upstream.auth_generation(),
+                )?;
+                Duration::from_secs(5)
             }
             Err(e) if e.retryable() => {
                 if e == Error::RedisUnavailable {
                     store_cache = None;
                 }
                 recovery.failed()?;
+                waiting.emit(
+                    &j,
+                    600,
+                    0,
+                    Some(e),
+                    upstream.authority(i),
+                    &recovery,
+                    upstream.auth_generation(),
+                )?;
                 // Physical M1 pump is a separate task and is not blocked here.
                 j.emit(
                     Event::M10Recovering,
@@ -302,15 +317,16 @@ pub(crate) async fn prepare_candidate(
     let proof = coverage.borrow().clone();
     let terminal = Some(&label) == plan.labels.last();
     let candidate = if !terminal
-        && proof.as_ref().is_some_and(|p| {
-            p.supports(label, &initial.rows, chrono::Utc::now().timestamp_millis())
-        }) {
+        && proof
+            .as_ref()
+            .is_some_and(|p| p.supports(label, &initial.rows, upstream.now()))
+    {
         Slot::build(
             plan,
             label,
             initial.rows.clone(),
             Proof::Ws(proof.ok_or(Error::Range)?),
-            chrono::Utc::now().timestamp_millis(),
+            upstream.now(),
         )?
     } else {
         let start = chrono::DateTime::from_timestamp_millis(label).ok_or(Error::Range)?;
@@ -319,16 +335,29 @@ pub(crate) async fn prepare_candidate(
             .map_err(|_| Error::Range)?;
         let grant = upstream.grant().await?;
         let raw = upstream
-            .history(plan.instrument, &grant.token, &request)
+            .history_observed(plan.instrument, &grant.token, &request, journal)
             .await?;
-        Slot::rest(plan, label, raw, chrono::Utc::now().timestamp_millis())?
+        let metadata = crate::service::upstream_diagnostics::history_metadata(&raw);
+        Slot::rest(plan, label, raw, upstream.now()).map_err(|e| {
+            crate::service::upstream_diagnostics::admission(
+                journal,
+                crate::service::upstream_diagnostics::Operation::M10History,
+                600,
+                grant.generation,
+                Some((label, label + 600000)),
+                metadata,
+                e,
+            )
+            .err()
+            .unwrap_or(e)
+        })?
     };
     let current = store.source.inventory(label, label + 600000).await?;
     pending.observe(plan, label, &current)?;
     let divergence = if initial.tokens != current.tokens {
         Some(crate::journal::CandidateStage::InventoryReread)
     } else if matches!(&candidate.proof, Proof::Ws(old) if !coverage.borrow().as_ref().is_some_and(|now|
-        now.generation == old.generation && now.supports(label, &current.rows, chrono::Utc::now().timestamp_millis())))
+        now.generation == old.generation && now.supports(label, &current.rows, upstream.now())))
     {
         Some(crate::journal::CandidateStage::CoverageReread)
     } else {

@@ -35,23 +35,120 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
 };
 pub mod rest_resync;
+pub mod upstream_diagnostics;
 
 /// Production has only fixed-origin adapters. The loopback transport seam is
 /// compiled exclusively into tests, never selected by config/env in a release.
 pub(crate) struct Upstream {
     auth: Arc<Auth>,
     account: String,
+    calendars: std::sync::Mutex<BTreeMap<ShadowInstrument, Arc<ScheduleCache>>>,
     #[cfg(test)]
     wire: Option<Arc<test_support::Wire>>,
+}
+struct ScheduleCache {
+    calendar: std::sync::Mutex<Option<Arc<crate::m10::calendar::Calendar>>>,
+    refresh: tokio::sync::Mutex<Instant>,
+}
+impl Default for ScheduleCache {
+    fn default() -> Self {
+        Self {
+            calendar: Default::default(),
+            refresh: tokio::sync::Mutex::new(Instant::now()),
+        }
+    }
 }
 impl Upstream {
     fn production(secret: SecretToken, account: String) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
             auth: Auth::new(secret, account.clone())?,
             account,
+            calendars: Default::default(),
             #[cfg(test)]
             wire: None,
         }))
+    }
+    pub(crate) fn now(&self) -> i64 {
+        self.auth.now()
+    }
+    pub(crate) fn auth_generation(&self) -> u64 {
+        self.auth.generation()
+    }
+    fn schedule_cache(&self, i: ShadowInstrument) -> Result<Arc<ScheduleCache>> {
+        Ok(self
+            .calendars
+            .lock()
+            .map_err(|_| Error::Calendar)?
+            .entry(i)
+            .or_default()
+            .clone())
+    }
+    pub(crate) fn authority(&self, i: ShadowInstrument) -> crate::availability::Authority {
+        let cal = self
+            .schedule_cache(i)
+            .ok()
+            .and_then(|c| c.calendar.lock().ok().and_then(|v| v.clone()));
+        crate::availability::Authority::at(cal.as_deref(), self.now())
+    }
+    pub(crate) async fn calendar(
+        &self,
+        i: ShadowInstrument,
+        j: &Journal,
+        tf: u32,
+    ) -> Result<Arc<crate::m10::calendar::Calendar>> {
+        let cache = self.schedule_cache(i)?;
+        let mut refresh = tokio::time::timeout(Duration::from_secs(5), cache.refresh.lock())
+            .await
+            .map_err(|_| Error::UpstreamUnavailable)?;
+        let old = cache
+            .calendar
+            .lock()
+            .map_err(|_| Error::Calendar)?
+            .clone()
+            .filter(|c| c.fresh(self.now()).is_ok());
+        if Instant::now() < *refresh {
+            return old.ok_or(Error::UpstreamUnavailable);
+        }
+        // Set the retry boundary before await, including cancellation/STOP.
+        *refresh = Instant::now() + Duration::from_secs(5);
+        let fetched = async {
+            let g = self.grant().await?;
+            self.schedule_observed(i, &g.token, j, tf).await
+        }
+        .await;
+        let raw = match fetched {
+            Ok(v) => v,
+            Err(e) if crate::availability::waiting(e) => return old.ok_or(e),
+            Err(e) => return Err(e),
+        };
+        let metadata = upstream_diagnostics::schedule_metadata(&raw);
+        let cal = Arc::new(
+            crate::m10::calendar::Calendar::admit(raw, i, self.now()).map_err(|e| {
+                upstream_diagnostics::admission(
+                    j,
+                    upstream_diagnostics::Operation::Schedule,
+                    tf,
+                    self.auth_generation(),
+                    None,
+                    metadata,
+                    e,
+                )
+                .err()
+                .unwrap_or(e)
+            })?,
+        );
+        *cache.calendar.lock().map_err(|_| Error::Calendar)? = Some(cal.clone());
+        *refresh = Instant::now() + Duration::from_secs(900);
+        j.emit(
+            Event::CalendarReady,
+            0,
+            Details {
+                timeframe_seconds: Some(tf),
+                rows: Some(cal.days.len()),
+                ..Default::default()
+            },
+        )?;
+        Ok(cal)
     }
     pub(crate) async fn grant(&self) -> Result<crate::auth::Grant> {
         #[cfg(test)]
@@ -63,6 +160,7 @@ impl Upstream {
     pub(crate) fn authorization_alive(&self, now: i64) -> bool {
         self.auth.authorization_alive(now)
     }
+    #[cfg(test)]
     pub(crate) async fn schedule(
         &self,
         i: ShadowInstrument,
@@ -72,24 +170,66 @@ impl Upstream {
         if let Some(wire) = &self.wire {
             return wire.schedule(i, token).await;
         }
+        self.schedule_observed(i, token, &Journal::new("unused-test".into(), i), 600)
+            .await
+    }
+    async fn schedule_observed(
+        &self,
+        i: ShadowInstrument,
+        token: &broker_finam::AccessToken,
+        j: &Journal,
+        tf: u32,
+    ) -> Result<broker_finam::PrimaryScheduleSnapshotV1> {
+        #[cfg(test)]
+        if let Some(wire) = &self.wire {
+            return wire.schedule(i, token).await.map_err(|e| {
+                upstream_diagnostics::fixture_failure(
+                    j,
+                    upstream_diagnostics::Operation::Schedule,
+                    tf,
+                    self.auth_generation(),
+                    None,
+                    e,
+                )
+            });
+        }
         let client = if i == ShadowInstrument::Imoexf {
             Stage8bP1fO2GetOnlyClientV1::new(self.account.clone())
         } else {
             Stage8bP1fO2GetOnlyClientV1::for_shadow_instrument(self.account.clone(), i)
         }
         .map_err(|_| Error::Config)?;
-        tokio::time::timeout(
+        let mut meta = PrimaryGetMetadata::default();
+        let result = tokio::time::timeout(
             Duration::from_secs(5),
-            client.fetch_schedule_primary(token, &std::sync::atomic::AtomicU64::new(0)),
+            client.fetch_schedule_primary_diagnosed(
+                token,
+                &std::sync::atomic::AtomicU64::new(0),
+                &mut meta,
+            ),
         )
-        .await
-        .map_err(|_| Error::Read)?
-        .map_err(|e| match e {
-            PrimaryGetFailure::Timeout | PrimaryGetFailure::Unavailable => Error::Read,
-            PrimaryGetFailure::Authentication => Error::AuthBinding,
-            _ => Error::Calendar,
-        })
+        .await;
+        result
+            .unwrap_or_else(|_| {
+                Err(PrimaryGetRejection::new(
+                    PrimaryGetFailure::Timeout,
+                    PrimaryGetReason::Deadline,
+                    &meta,
+                ))
+            })
+            .map_err(|e| {
+                upstream_diagnostics::fetch(
+                    j,
+                    upstream_diagnostics::Operation::Schedule,
+                    tf,
+                    self.auth_generation(),
+                    None,
+                    e,
+                    Error::Calendar,
+                )
+            })
     }
+    #[cfg(test)]
     pub(crate) async fn history(
         &self,
         i: ShadowInstrument,
@@ -100,24 +240,58 @@ impl Upstream {
         if let Some(wire) = &self.wire {
             return wire.history(i, token, plan).await;
         }
-        let client = if i == ShadowInstrument::Imoexf {
-            Stage8bP1fO2GetOnlyClientV1::new(self.account.clone())
-        } else {
-            Stage8bP1fO2GetOnlyClientV1::for_shadow_instrument(self.account.clone(), i)
+        self.history_observed(i, token, plan, &Journal::new("unused-test".into(), i))
+            .await
+    }
+    pub(crate) async fn history_observed(
+        &self,
+        i: ShadowInstrument,
+        token: &broker_finam::AccessToken,
+        plan: &ClosedM1RequestPlan,
+        j: &Journal,
+    ) -> Result<broker_finam::sparse_m10::ClosedM1SnapshotEvidenceV1> {
+        let range = Some((
+            plan.start().timestamp_millis(),
+            plan.end().timestamp_millis(),
+        ));
+        #[cfg(test)]
+        if let Some(wire) = &self.wire {
+            return wire.history(i, token, plan).await.map_err(|e| {
+                upstream_diagnostics::fixture_failure(
+                    j,
+                    upstream_diagnostics::Operation::M10History,
+                    600,
+                    self.auth_generation(),
+                    range,
+                    e,
+                )
+            });
         }
-        .map_err(|_| Error::Config)?;
-        let attempts = std::sync::atomic::AtomicU64::new(0);
-        tokio::time::timeout(
+        let mut meta = PrimaryGetMetadata::default();
+        let result = tokio::time::timeout(
             Duration::from_secs(5),
-            client.fetch_closed_m1_primary(token, plan, &attempts),
+            self.history_diagnosed(i, token, plan, &mut meta),
         )
-        .await
-        .map_err(|_| Error::Read)?
-        .map_err(|e| match e {
-            PrimaryGetFailure::Timeout | PrimaryGetFailure::Unavailable => Error::Read,
-            PrimaryGetFailure::Authentication => Error::AuthBinding,
-            _ => Error::Protocol,
-        })
+        .await;
+        result
+            .unwrap_or_else(|_| {
+                Err(PrimaryGetRejection::new(
+                    PrimaryGetFailure::Timeout,
+                    PrimaryGetReason::Deadline,
+                    &meta,
+                ))
+            })
+            .map_err(|e| {
+                upstream_diagnostics::fetch(
+                    j,
+                    upstream_diagnostics::Operation::M10History,
+                    600,
+                    self.auth_generation(),
+                    range,
+                    e,
+                    Error::Protocol,
+                )
+            })
     }
     async fn history_diagnosed(
         &self,
@@ -367,6 +541,7 @@ async fn worker_feed(
     let mut generation = 0u64;
     let recovery = crate::recovery::Recovery::default();
     let mut attempts = 0u32;
+    let mut waiting = crate::availability::Wait::default();
     loop {
         if *rx.borrow() {
             break;
@@ -401,7 +576,20 @@ async fn worker_feed(
                 return Err(e);
             }
             Err(e) => {
-                recovery.failed()?;
+                if crate::availability::waiting(e) {
+                    recovery.wait_availability()?;
+                } else {
+                    recovery.failed()?;
+                }
+                waiting.emit(
+                    &j,
+                    60,
+                    generation,
+                    Some(e),
+                    auth.authority(i),
+                    &recovery,
+                    auth.auth_generation(),
+                )?;
                 j.emit(
                     Event::TransportLost,
                     generation,
@@ -458,10 +646,11 @@ async fn pump(
     gen: u64,
     tx: mpsc::Sender<Batch>,
     sent: Arc<AtomicBool>,
+    auth: Arc<Upstream>,
 ) -> Result<()> {
     let mut p = Protocol::new(i);
     let began = Instant::now();
-    let mut last_rx = Utc::now().timestamp_millis();
+    let mut last_rx = auth.now();
     let mut last_ping = Instant::now();
     let mut pong: Option<(Instant, Vec<u8>)> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -470,24 +659,25 @@ async fn pump(
          _=tick.tick()=>{
           if !p.bound()&&began.elapsed()>Duration::from_secs(5)&&!p_handshake_sent(&p){return Err(Error::SubscribeTimeout)}
           if pong.as_ref().is_some_and(|(at,_)|at.elapsed()>Duration::from_secs(5)){return Err(Error::Heartbeat)}
-          if pong.is_none()&&last_ping.elapsed()>=Duration::from_secs(15){let payload=gen.to_be_bytes().to_vec();tokio::time::timeout(Duration::from_secs(2),ws.send(Message::Ping(payload.clone()))).await.map_err(|_|Error::Send)?.map_err(|_|Error::Send)?;pong=Some((Instant::now(),payload));last_ping=Instant::now();j.emit(Event::Heartbeat,gen,Details{received_at_ms:Some(last_rx),..Default::default()})?;}
+          if pong.is_none()&&last_ping.elapsed()>=Duration::from_secs(15){let payload=gen.to_be_bytes().to_vec();tokio::time::timeout(Duration::from_secs(2),ws.send(Message::Ping(payload.clone()))).await.map_err(|_|Error::UpstreamUnavailable)?.map_err(socket_error)?;pong=Some((Instant::now(),payload));last_ping=Instant::now();j.emit(Event::Heartbeat,gen,Details{received_at_ms:Some(last_rx),..Default::default()})?;}
          },
          message=ws.next()=>{
-          let message=message.ok_or(Error::Closed)?.map_err(|_|Error::Read)?;let now=Utc::now();last_rx=now.timestamp_millis();
+          let message=message.ok_or(Error::UpstreamUnavailable)?.map_err(socket_error)?;let now=DateTime::<Utc>::from_timestamp_millis(auth.now()).ok_or(Error::Clock)?;last_rx=now.timestamp_millis();
           match message {
            Message::Text(text)=>{
             let observed = match p.receive_diagnosed(&text,now) {
              Ok(value)=>value,
              Err(rejected)=>{
-              j.emit_bounded(Event::ProtocolRejected,gen,Details{auth_generation:Some(grant.generation),protocol:Some(rejected.diagnostic),..Default::default()})?;
+              let mut diagnostic=rejected.diagnostic;diagnostic.connection_age_ms=Some(began.elapsed().as_millis() as u64);
+              j.emit_bounded(Event::ProtocolRejected,gen,Details{auth_generation:Some(grant.generation),shared_auth_generation:Some(auth.auth_generation()),protocol:Some(diagnostic),..Default::default()})?;
               return Err(rejected.error);
              }
             };
             match observed {
-            Observed::Handshake=>{j.emit(Event::Handshake,gen,Details::default())?;if now.timestamp_millis()>=grant.expires_at_ms-1000{return Err(Error::AuthUnavailable)}let request=broker_finam::build_ws_subscribe_bars_request(i.venue_symbol(),"TIME_FRAME_M1",&grant.token);tokio::time::timeout(Duration::from_secs(2),ws.send(Message::Text(request.to_string()))).await.map_err(|_|Error::Send)?.map_err(|_|Error::Send)?;p.sent()?;sent.store(true,Ordering::SeqCst);j.emit(Event::SubscribeSent,gen,Details::default())?;},
+            Observed::Handshake=>{j.emit(Event::Handshake,gen,Details::default())?;if now.timestamp_millis()>=grant.expires_at_ms-1000{return Err(Error::AuthUnavailable)}let request=broker_finam::build_ws_subscribe_bars_request(i.venue_symbol(),"TIME_FRAME_M1",&grant.token);tokio::time::timeout(Duration::from_secs(2),ws.send(Message::Text(request.to_string()))).await.map_err(|_|Error::UpstreamUnavailable)?.map_err(socket_error)?;p.sent()?;sent.store(true,Ordering::SeqCst);j.emit(Event::SubscribeSent,gen,Details::default())?;},
             Observed::Closed=>{
              j.emit_bounded(Event::ProtocolControl,gen,Details{auth_generation:Some(grant.generation),protocol:Some(crate::protocol::Diagnostic::new(crate::protocol::Stage::Control,crate::protocol::Reason::SessionClosed,crate::protocol::FrameKind::Text,text.len(),Error::Closed)),..Default::default()})?;
-             return Err(Error::Closed);
+             return Err(Error::UpstreamUnavailable);
             },Observed::Ignored=>{},
             Observed::Bars{bound_now,rows,snapshot_rows}=>{
              if bound_now{j.emit(Event::BarsSubscriptionBound,gen,Details::default())?;}
@@ -495,9 +685,9 @@ async fn pump(
              tx.try_send(Batch{rows,received:last_rx,bound:true}).map_err(|_|Error::Backpressure)?;
             },
            }},
-           Message::Ping(_)=>{tokio::time::timeout(Duration::from_secs(2),ws.flush()).await.map_err(|_|Error::Send)?.map_err(|_|Error::Send)?;},
+           Message::Ping(_)=>{tokio::time::timeout(Duration::from_secs(2),ws.flush()).await.map_err(|_|Error::UpstreamUnavailable)?.map_err(socket_error)?;},
            Message::Pong(payload)=>{if pong.as_ref().is_some_and(|(_,p)|p==&payload){pong=None;}},
-           Message::Close(_)=>return Err(Error::Closed),
+           Message::Close(frame)=>return Err(close_error(frame.as_ref().map(|f|f.code))),
            other=>{
             let (kind,size)=match other {Message::Binary(b)=>(crate::protocol::FrameKind::Binary,b.len()),_=>(crate::protocol::FrameKind::Other,0)};
             j.emit_bounded(Event::ProtocolRejected,gen,Details{auth_generation:Some(grant.generation),protocol:Some(crate::protocol::Diagnostic::new(crate::protocol::Stage::Pump,crate::protocol::Reason::MessageKind,kind,size,Error::Protocol)),..Default::default()})?;
@@ -510,6 +700,43 @@ async fn pump(
 }
 fn p_handshake_sent(p: &Protocol) -> bool {
     p.subscription_sent()
+}
+fn socket_error(e: tokio_tungstenite::tungstenite::Error) -> Error {
+    use tokio_tungstenite::tungstenite::{error::ProtocolError, Error as W};
+    match e {
+        W::ConnectionClosed
+        | W::AlreadyClosed
+        | W::Protocol(ProtocolError::ResetWithoutClosingHandshake) => Error::UpstreamUnavailable,
+        W::Io(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            Error::UpstreamUnavailable
+        }
+        W::Http(r) if matches!(r.status().as_u16(), 408 | 429 | 500 | 502 | 503 | 504) => {
+            Error::UpstreamUnavailable
+        }
+        W::Http(r) if matches!(r.status().as_u16(), 401 | 403) => Error::AuthBinding,
+        _ => Error::Protocol,
+    }
+}
+fn close_error(
+    code: Option<tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode>,
+) -> Error {
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode as C;
+    match code {
+        None | Some(C::Normal | C::Away | C::Abnormal | C::Restart | C::Again | C::Error) => {
+            Error::UpstreamUnavailable
+        }
+        _ => Error::Protocol,
+    }
 }
 
 async fn connect(upstream: &Upstream, grant: &crate::auth::Grant) -> Result<Socket> {
@@ -536,9 +763,9 @@ async fn connect(upstream: &Upstream, grant: &crate::auth::Grant) -> Result<Sock
         connect_async_with_config(request, Some(config), true),
     )
     .await
-    .map_err(|_| Error::Connect)?
+    .map_err(|_| Error::UpstreamUnavailable)?
     .map(|v| v.0)
-    .map_err(|_| Error::Connect)
+    .map_err(socket_error)
 }
 async fn iteration(
     c: Arc<Config>,
@@ -576,6 +803,7 @@ async fn iteration(
                 ..Default::default()
             },
         )?;
+        let _calendar = auth.calendar(i, &j, 60).await?;
         let grant = auth.grant().await?;
         j.emit(
             Event::AuthReady,
@@ -598,7 +826,16 @@ async fn iteration(
     };
     let (tx, mut frames) = mpsc::channel(1024);
     let sent = Arc::new(AtomicBool::new(false));
-    let mut handle = tokio::spawn(pump(socket, grant, i, j.clone(), gen, tx, sent.clone()));
+    let mut handle = tokio::spawn(pump(
+        socket,
+        grant,
+        i,
+        j.clone(),
+        gen,
+        tx,
+        sent.clone(),
+        auth.clone(),
+    ));
     // Abort-on-drop covers STOP/cancellation even during a REST request.
     struct Abort(tokio::task::AbortHandle);
     impl Drop for Abort {
@@ -641,9 +878,11 @@ async fn iteration(
             let mut ready = false;
             let mut bound = false;
             let mut bound_from = None;
+            let mut last_verified_ws_close: Option<i64> = None;
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             let mut refresh = tokio::time::interval(Duration::from_secs(30));
             let mut renewal = tokio::task::JoinSet::new();
+            let mut availability = crate::availability::Wait::default();
             loop {
                 tokio::select! {
                  biased;
@@ -652,15 +891,29 @@ async fn iteration(
                  _=refresh.tick()=>{if renewal.is_empty(){let a=auth.clone();renewal.spawn(async move{a.grant().await});}},
                  outcome=renewal.join_next(),if !renewal.is_empty()=>{match outcome.ok_or(Error::AuthUnavailable)?.map_err(|_|Error::AuthUnavailable)?{Ok(g)=>j.emit(Event::AuthReady,gen,Details{auth_generation:Some(g.generation),expires_at_ms:Some(g.expires_at_ms),..Default::default()})?,Err(e)if e.retryable()=>{},Err(e)=>return Err(e)}},
                  _=tick.tick()=>{
-                  let now=Utc::now().timestamp_millis();if !auth.auth.authorization_alive(now){return Err(Error::AuthUnavailable)}let closed:Vec<_>=pending.keys().copied().take_while(|k|k.saturating_add(61000)<=now).collect();
+                  let now=auth.now();if !auth.auth.authorization_alive(now){return Err(Error::AuthUnavailable)}let closed:Vec<_>=pending.keys().copied().take_while(|k|k.saturating_add(61000)<=now).collect();
                   for key in closed {let (mut bar,received)=pending.remove(&key).ok_or(Error::Range)?;bar.is_final=true;
                    let source=if bar.source_kind==broker_core::MarketDataSourceKind::LiveStream{Origin::WsObserved}else{Origin::RestRecovery};
                    // A forming row was received earlier; finalization time is separate from
                    // its original network receipt, never retimed to pretend Live delivery.
-                   let record=Record::from_bar(&bar,i,source,received,now,gen)?;publish(&publisher,&record,&j,gen,&progress,&recovery).await?;
+                   let record=Record::from_bar(&bar,i,source,received,now,gen)?;
+                   let outcome=publish(&publisher,&record,&j,gen,&progress,&recovery).await?;
+                   // An exact canonical duplicate is real fresh WS observation,
+                   // not a new canonical append and never retrospective LIVE.
+                   if source==Origin::WsObserved&&matches!(outcome,Some(Published::Appended|Published::ExactDuplicate)) {
+                    last_verified_ws_close=Some(last_verified_ws_close.map_or(record.close_ms,|old|old.max(record.close_ms)));
+                   }
                   }
-                  if let Some(from_ms)=bound_from {coverage.send_replace(Some(crate::m10::Coverage{generation:gen,from_ms,through_ms:(now-1000).div_euclid(60000)*60000,observed_at_ms:Utc::now().timestamp_millis()}));}
-                  if bound&&!ready&&pending.iter().all(|(k,_)|k.saturating_add(61000)>now){let cp=publisher.checkpoint().await?;j.emit(Event::Ready,gen,Details{cursor_open_ms:cp.as_ref().map(|r|r.open_ms),fresh_bar_observed:Some(fresh_ws_record(cp.as_ref(),now)),..Default::default()})?;ready=true;}
+                  if let Some(from_ms)=bound_from {coverage.send_replace(Some(crate::m10::Coverage{generation:gen,from_ms,through_ms:(now-1000).div_euclid(60000)*60000,observed_at_ms:now}));}
+                  // Schedule HTTP never blocks the physical pump. This finite
+                  // branch is raced by STOP and the same active recovery budget.
+                  let _cal=auth.calendar(i,&j,60).await?;
+                  let phase=auth.authority(i).phase;
+                  availability.emit(&j,60,gen,None,auth.authority(i),&recovery,auth.auth_generation())?;
+                  let fresh=last_verified_ws_close.is_some_and(|close|close<=now&&now.saturating_sub(close)<=180000);
+                  if bound&&!ready&&matches!(phase,crate::availability::Phase::Trading|crate::availability::Phase::Auction)&&pending.iter().all(|(k,_)|k.saturating_add(61000)>now)&&fresh{let cp=publisher.checkpoint().await?;j.emit(Event::Ready,gen,Details{cursor_open_ms:cp.as_ref().map(|r|r.open_ms),fresh_bar_observed:Some(true),..Default::default()})?;ready=true;}
+                  if ready&&!fresh{ready=false;j.emit(Event::TransportObserving,gen,Details{fresh_bar_observed:Some(false),..Default::default()})?;}
+                  if ready&&!matches!(phase,crate::availability::Phase::Trading|crate::availability::Phase::Auction){ready=false;j.emit(Event::TransportObserving,gen,Details{fresh_bar_observed:Some(false),..Default::default()})?;}
                   if stable_connection(observing_since,Instant::now()){progress.store(true,Ordering::SeqCst);recovery.progressed();}
                  },
                 }
@@ -683,6 +936,7 @@ pub(crate) async fn wait_stop(stop: &mut watch::Receiver<bool>) {
     }
 }
 
+#[cfg(test)]
 fn fresh_ws_record(record: Option<&Record>, now: i64) -> bool {
     record.is_some_and(|r| {
         r.source == Origin::WsObserved
@@ -704,7 +958,7 @@ async fn publish(
     gen: u64,
     progress: &AtomicBool,
     recovery: &crate::recovery::Recovery,
-) -> Result<()> {
+) -> Result<Option<Published>> {
     if !j.permits(60, r.open_ms, r.close_ms)? {
         j.emit_bounded(
             Event::PublicationVeto,
@@ -715,7 +969,7 @@ async fn publish(
                 ..Default::default()
             },
         )?;
-        return Ok(());
+        return Ok(None);
     }
     let receipt = p.publish_confirmed(r).await?;
     let event = match receipt.outcome {
@@ -741,7 +995,14 @@ async fn publish(
             }
             Event::BarPublished
         }
-        Published::ExactDuplicate => Event::DuplicateSuppressed,
+        Published::ExactDuplicate => {
+            if r.source == Origin::WsObserved {
+                if let Some(runtime) = j.runtime() {
+                    runtime.observed_ws(r.instrument, r.open_ms, r.received_at_ms)?;
+                }
+            }
+            Event::DuplicateSuppressed
+        }
         Published::RevisionObserved => Event::RevisionObserved,
     };
     j.emit(
@@ -754,7 +1015,8 @@ async fn publish(
             confirmed_at_ms: receipt.confirmed_at_ms,
             ..Default::default()
         },
-    )
+    )?;
+    Ok(Some(receipt.outcome))
 }
 async fn resync(
     c: &Config,
@@ -766,7 +1028,8 @@ async fn resync(
     frontier: (&AtomicBool, Option<i64>, &crate::recovery::Recovery),
 ) -> Result<()> {
     let (progress, previous, recovery) = frontier;
-    let cut = (Utc::now().timestamp_millis() - 1000).div_euclid(60000) * 60000;
+    let cut = (a.now() - 1000).div_euclid(60000) * 60000;
+    let calendar = a.calendar(i, j, 60).await?;
     let mut start = previous
         .map_or(cut - i64::from(c.bootstrap_minutes) * 60000, |v| v - 120000)
         .max(60000);
@@ -785,6 +1048,15 @@ async fn resync(
         let end = (start + 15 * 60000).min(cut);
         let g = a.grant().await?;
         let known = p.known_range(start, end).await?;
+        if known.is_empty()
+            && (start..end)
+                .step_by(60000)
+                .all(|open| calendar.closed_m1(open, open + 60000, a.now()))
+        {
+            start = end;
+            recovery.progressed();
+            continue;
+        }
         let begin = DateTime::<Utc>::from_timestamp_millis(start).ok_or(Error::Range)?;
         let finish = DateTime::<Utc>::from_timestamp_millis(end).ok_or(Error::Range)?;
         let plan =
@@ -794,7 +1066,7 @@ async fn resync(
         let received = evidence.parts.first().map(|p| p.received_at);
         let diagnostic =
             rest_resync::Diagnostic::snapshot(i, gen, g.generation, attempt, &plan, &evidence);
-        let admitted = rest_resync::admit(i, evidence, &plan, j, diagnostic.clone())?;
+        let admitted = rest_resync::admit_at(i, evidence, &plan, j, diagnostic.clone(), a.now())?;
         let received = received.ok_or(Error::Protocol)?; // admit above diagnoses missing parts
         if known.iter().any(|r| {
             !admitted
@@ -816,6 +1088,7 @@ async fn resync(
             publish(p, &r, j, gen, progress, recovery).await?;
         }
         start = end;
+        recovery.progressed(); // the exact requested interval, including known overlap, was resolved
     }
     j.emit(
         Event::ResyncCompleted,
@@ -906,6 +1179,8 @@ mod tests {
                 generation,
                 tx,
                 Arc::new(AtomicBool::new(false)),
+                Upstream::production(SecretToken::new("fixture-only"), "fixture-selected".into())
+                    .unwrap(),
             ));
             let batch = tokio::time::timeout(Duration::from_secs(2), rx.recv())
                 .await
@@ -918,7 +1193,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(result.err(), Some(Error::Closed));
+            assert_eq!(result.err(), Some(Error::UpstreamUnavailable));
             server.await.unwrap();
             journal
                 .emit(
@@ -961,7 +1236,9 @@ mod tests {
                 j,
                 1,
                 tx,
-                Arc::new(AtomicBool::new(false))
+                Arc::new(AtomicBool::new(false)),
+                Upstream::production(SecretToken::new("fixture-only"), "fixture-selected".into())
+                    .unwrap(),
             )
             .await
             .err(),

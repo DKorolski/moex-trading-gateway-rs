@@ -74,6 +74,7 @@ impl Diagnostic {
             .parts
             .first()
             .map(|p| PrimaryGetMetadata {
+                transport: None,
                 requested_at_ms: Some(p.requested_at.timestamp_millis()),
                 observed_at_ms: Some(p.received_at.timestamp_millis()),
                 http_status: Some(p.status),
@@ -148,7 +149,7 @@ pub(super) async fn fetch(
         let error = if r.failure == PrimaryGetFailure::Authentication {
             Error::AuthBinding
         } else if r.retryable() {
-            Error::Read
+            Error::UpstreamUnavailable
         } else {
             Error::Protocol
         };
@@ -172,18 +173,35 @@ pub(super) async fn fetch(
         }
     })
 }
+#[cfg(test)]
 pub(super) fn admit(
     i: ShadowInstrument,
     e: ClosedM1SnapshotEvidenceV1,
     plan: &ClosedM1RequestPlan,
     j: &Journal,
+    d: Diagnostic,
+) -> Result<AdmittedClosedM1Snapshot> {
+    admit_at(i, e, plan, j, d, Utc::now().timestamp_millis())
+}
+pub(super) fn admit_at(
+    i: ShadowInstrument,
+    e: ClosedM1SnapshotEvidenceV1,
+    plan: &ClosedM1RequestPlan,
+    j: &Journal,
     mut d: Diagnostic,
+    now: i64,
 ) -> Result<AdmittedClosedM1Snapshot> {
     if e.parts.is_empty() {
         reject(j, d, Error::Protocol)?;
         return Err(Error::Protocol);
     }
-    AdmittedClosedM1Snapshot::admit_for(i, e, plan, Utc::now()).map_err(|e| {
+    AdmittedClosedM1Snapshot::admit_for(
+        i,
+        e,
+        plan,
+        DateTime::<Utc>::from_timestamp_millis(now).ok_or(Error::Clock)?,
+    )
+    .map_err(|e| {
         d.reason = Reason::Snapshot(e.into());
         match reject(j, d, Error::Protocol) {
             Ok(()) => Error::Protocol,

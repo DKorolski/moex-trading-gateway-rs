@@ -13,6 +13,7 @@ pub(crate) struct Plan {
     pub calendar: PrimaryScheduleSnapshotV1,
     pub admitted_at_ms: i64,
 }
+#[derive(Clone)]
 pub(crate) struct Calendar {
     pub days: BTreeMap<i64, Vec<i64>>,
     snapshot: PrimaryScheduleSnapshotV1,
@@ -27,6 +28,34 @@ pub(crate) fn day_start(ms: i64) -> Result<i64> {
     Ok((ms + 10800000).div_euclid(86400000) * 86400000 - 10800000)
 }
 impl Calendar {
+    pub(crate) fn authority(&self, now: i64) -> Result<crate::availability::Authority> {
+        self.fresh(now)?;
+        use crate::availability::{Authority, Phase};
+        let interval = self.windows.iter().find(|(a, b, _)| *a <= now && now < *b);
+        Ok(Authority {
+            phase: match interval.map(|w| w.2) {
+                Some(0) => Phase::Quiet,
+                Some(1) => Phase::Trading,
+                Some(2) => Phase::Auction,
+                _ => Phase::Unknown,
+            },
+            evaluated_at_ms: now,
+            received_at_ms: Some(self.snapshot.received_at.timestamp_millis()),
+            valid_until_ms: Some(self.snapshot.received_at.timestamp_millis() + 86400000),
+            interval: interval.map(|w| (w.0, w.1)),
+            schedule_sha256: Some(self.snapshot.response_sha256.clone()),
+        })
+    }
+    /// Only positively covered CLOSED/CLEARING time may be omitted. Unknown
+    /// gaps still require REST proof, and known overlap is never skipped.
+    pub(crate) fn closed_m1(&self, open: i64, close: i64, now: i64) -> bool {
+        self.fresh(now).is_ok()
+            && close == open + 60000
+            && self
+                .windows
+                .iter()
+                .any(|&(a, b, k)| k == 0 && a <= open && close <= b)
+    }
     pub fn admit(
         snapshot: PrimaryScheduleSnapshotV1,
         i: ShadowInstrument,

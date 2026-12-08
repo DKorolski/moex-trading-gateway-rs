@@ -3,6 +3,8 @@ use super::*;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct PrimaryGetMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport: Option<TransportDiagnostic>,
     pub requested_at_ms: Option<i64>,
     pub observed_at_ms: Option<i64>,
     pub http_status: Option<u16>,
@@ -11,6 +13,53 @@ pub struct PrimaryGetMetadata {
     pub observed_body_bytes: u64,
     /// Full received body only; never a partial-prefix hash labelled as full.
     pub response_sha256: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct TransportDiagnostic {
+    pub is_timeout: bool,
+    pub is_connect: bool,
+    pub is_request: bool,
+    pub is_body: bool,
+    pub is_decode: bool,
+    pub io: Vec<IoDiagnostic>,
+    pub source_depth: u8,
+    pub source_truncated: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct IoDiagnostic {
+    pub kind: String,
+    pub raw_os_error: Option<i32>,
+}
+impl TransportDiagnostic {
+    pub fn capture(error: &reqwest::Error) -> Self {
+        use std::error::Error as _;
+        let mut source = error.source();
+        let mut io = Vec::new();
+        let mut depth = 0;
+        while let Some(e) = source {
+            if depth == 8 {
+                break;
+            }
+            if let Some(e) = e.downcast_ref::<std::io::Error>() {
+                io.push(IoDiagnostic {
+                    kind: format!("{:?}", e.kind()),
+                    raw_os_error: e.raw_os_error(),
+                });
+            }
+            depth += 1;
+            source = e.source();
+        }
+        Self {
+            is_timeout: error.is_timeout(),
+            is_connect: error.is_connect(),
+            is_request: error.is_request(),
+            is_body: error.is_body(),
+            is_decode: error.is_decode(),
+            io,
+            source_depth: depth,
+            source_truncated: source.is_some(),
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -37,6 +86,9 @@ pub struct PrimaryGetRejection {
     pub metadata: PrimaryGetMetadata,
 }
 impl PrimaryGetRejection {
+    pub fn transport_diagnostic(error: &reqwest::Error) -> TransportDiagnostic {
+        TransportDiagnostic::capture(error)
+    }
     pub fn new(
         failure: PrimaryGetFailure,
         reason: PrimaryGetReason,
@@ -74,9 +126,17 @@ impl PrimaryGetRejection {
     pub fn transport(error: reqwest::Error, body: bool, metadata: &PrimaryGetMetadata) -> Self {
         use std::error::Error as _;
         let failure = super::transport_kind(&error);
+        let mut metadata = metadata.clone();
+        metadata.transport = Some(TransportDiagnostic::capture(&error));
         let mut source = error.source();
         let mut temporary_socket = false;
+        let mut depth = 0;
         while let Some(e) = source {
+            if depth == 8 {
+                temporary_socket = false;
+                break;
+            }
+            depth += 1;
             if let Some(io) = e.downcast_ref::<std::io::Error>() {
                 temporary_socket |= matches!(
                     io.kind(),
@@ -98,7 +158,7 @@ impl PrimaryGetRejection {
         } else {
             PrimaryGetReason::UnknownTransport
         };
-        Self::new(failure, reason, metadata)
+        Self::new(failure, reason, &metadata)
     }
 }
 
@@ -160,6 +220,63 @@ async fn complete_diagnosed(
 }
 
 impl Stage8bP1fO2GetOnlyClientV1 {
+    pub async fn fetch_schedule_primary_diagnosed(
+        &self,
+        token: &AccessToken,
+        attempts: &AtomicU64,
+        meta: &mut PrimaryGetMetadata,
+    ) -> Result<PrimaryScheduleSnapshotV1, PrimaryGetRejection> {
+        let requested_at = Utc::now();
+        *meta = PrimaryGetMetadata {
+            requested_at_ms: Some(requested_at.timestamp_millis()),
+            ..Default::default()
+        };
+        if token.is_empty() {
+            return Err(PrimaryGetRejection::new(
+                PrimaryGetFailure::Authentication,
+                PrimaryGetReason::MissingToken,
+                meta,
+            ));
+        }
+        let url = self
+            .render_and_validate(&Stage8bP1fO2GetRouteV1::AssetSchedule)
+            .map_err(|_| {
+                PrimaryGetRejection::new(
+                    PrimaryGetFailure::Integrity,
+                    PrimaryGetReason::Route,
+                    meta,
+                )
+            })?;
+        let raw_body = complete_diagnosed(
+            self.http.get(url).bearer_auth(token.as_str()),
+            attempts,
+            65536,
+            meta,
+        )
+        .await?;
+        let received_at = Utc::now();
+        if received_at < requested_at {
+            return Err(PrimaryGetRejection::new(
+                PrimaryGetFailure::Integrity,
+                PrimaryGetReason::Clock,
+                meta,
+            ));
+        }
+        Ok(PrimaryScheduleSnapshotV1 {
+            endpoint: format!(
+                "{STAGE8B_P1F_O2_FINAM_BASE_URL}/v1/assets/{}/schedule",
+                self.venue_symbol
+            ),
+            symbol: self.venue_symbol.clone(),
+            requested_at,
+            received_at,
+            status: 200,
+            transport_complete: true,
+            declared_body_bytes: meta.declared_body_bytes,
+            response_sha256: meta.response_sha256.clone().expect("full body"),
+            raw_body,
+        })
+    }
     /// Same fixed-origin guarded single GET. Mutable safe metadata survives an
     /// outer deadline/cancellation; no raw evidence/secret enters diagnostics.
     pub async fn fetch_closed_m1_primary_diagnosed(

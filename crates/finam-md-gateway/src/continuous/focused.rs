@@ -14,6 +14,46 @@ use crate::{
 use serde_json::json;
 use std::sync::atomic::Ordering;
 
+#[tokio::test]
+#[ignore = "requires disposable local Redis"]
+async fn night_startup_reject_preserves_prior_terminal_and_never_looks_orderly() {
+    let (_root, c) = fixture().await;
+    let r = Runtime::open(&c, instance_token(&c).unwrap())
+        .await
+        .unwrap();
+    r.finish(true, false).await.unwrap();
+    drop(r);
+    let (old, body) = {
+        let d = disk::Disk::lock(&c, false).unwrap();
+        (
+            d.raw_hash("attempt.json").unwrap(),
+            d.read::<serde_json::Value>("attempt.json").unwrap(),
+        )
+    };
+    let mut conn = data::connection(&c).await.unwrap();
+    let _: usize = redis::cmd("DEL")
+        .arg(format!("{}:dataset", c.prefix()))
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert!(matches!(
+        Runtime::open(&c, instance_token(&c).unwrap()).await,
+        Err(Error::LifecycleHold)
+    ));
+    let d = disk::Disk::lock(&c, false).unwrap();
+    let prior: serde_json::Value = d.read("prior-terminal-attempt.json").unwrap();
+    assert_eq!(prior["original_raw_sha256"], old);
+    assert_eq!(prior["attempt"], body);
+    let attempt: Attempt = d.read("attempt.json").unwrap();
+    assert_eq!(attempt.phase, "opening");
+    assert!(!attempt.orderly);
+    drop(d);
+    assert!(matches!(
+        Runtime::open(&c, instance_token(&c).unwrap()).await,
+        Err(Error::LifecycleHold)
+    ));
+}
+
 pub(crate) fn row(i: ShadowInstrument, at: i64) -> Record {
     let mut r = crate::publication::tests::record();
     r.instrument = i;

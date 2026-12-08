@@ -46,6 +46,8 @@ pub enum Event {
     ProtocolControl,
     RestResyncRejected,
     PublicationVeto,
+    AvailabilityState,
+    UpstreamRejected,
 }
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -56,6 +58,12 @@ pub enum CandidateStage {
 }
 #[derive(Default, Serialize)]
 pub struct Details {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<crate::service::upstream_diagnostics::Diagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub availability: Option<crate::availability::Observation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_auth_generation: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rest_resync: Option<crate::service::rest_resync::Diagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -181,8 +189,10 @@ impl Journal {
     /// Repeated recoverable controls cannot exhaust rejecting-branch diagnostics.
     /// Suppression allocates no sequence number and does not alter retry policy.
     pub fn emit_bounded(&self, event: Event, generation: u64, details: Details) -> Result<()> {
-        let budget = if event == Event::RestResyncRejected {
-            if details.rest_resync.as_ref().is_some_and(|d| d.retryable) {
+        let budget = if event == Event::RestResyncRejected || event == Event::UpstreamRejected {
+            if details.rest_resync.as_ref().is_some_and(|d| d.retryable)
+                || details.upstream.as_ref().is_some_and(|d| d.retryable)
+            {
                 &self.rest_transient_diagnostics
             } else {
                 &self.rest_terminal_diagnostics

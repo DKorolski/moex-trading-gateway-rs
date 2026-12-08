@@ -8,6 +8,7 @@ use broker_finam::{
 use serde_json::{json, Value};
 mod continuous;
 mod continuous_r1;
+mod night;
 mod process;
 mod resilience;
 mod rest_resync;
@@ -20,11 +21,15 @@ use tokio::{
 };
 
 pub(super) struct Wire {
+    clock: crate::availability::Clock,
     http: reqwest::Client,
     http_origin: String,
     ws_origin: String,
 }
 impl Wire {
+    fn now(&self) -> DateTime<Utc> {
+        DateTime::from_timestamp_millis(self.clock.now()).unwrap()
+    }
     // Existing cfg(test) wire seam, now carrying the same safe typed fetch
     // result into the real production resync/worker/supervisor path.
     pub(super) async fn history_diagnosed(
@@ -34,7 +39,7 @@ impl Wire {
         plan: &ClosedM1RequestPlan,
         meta: &mut PrimaryGetMetadata,
     ) -> std::result::Result<ClosedM1SnapshotEvidenceV1, PrimaryGetRejection> {
-        let requested_at = Utc::now();
+        let requested_at = self.now();
         *meta = PrimaryGetMetadata {
             requested_at_ms: Some(requested_at.timestamp_millis()),
             ..Default::default()
@@ -85,7 +90,7 @@ impl Wire {
                 meta,
             )
         })?;
-        let received_at = Utc::now();
+        let received_at = self.now();
         meta.observed_at_ms = Some(received_at.timestamp_millis());
         Ok(ClosedM1SnapshotEvidenceV1 {
             policy: OBSERVED_M1_POLICY_V1.into(),
@@ -116,7 +121,7 @@ impl Wire {
         i: ShadowInstrument,
         token: &AccessToken,
     ) -> Result<broker_finam::PrimaryScheduleSnapshotV1> {
-        let requested_at = Utc::now();
+        let requested_at = self.now();
         let response = self
             .http
             .get(format!(
@@ -129,11 +134,15 @@ impl Wire {
             .await
             .map_err(|_| Error::Read)?;
         if response.status() != 200 {
-            return Err(Error::Calendar);
+            return Err(match response.status().as_u16() {
+                408 | 429 | 500 | 502 | 503 | 504 => Error::UpstreamUnavailable,
+                401 | 403 => Error::AuthBinding,
+                _ => Error::Calendar,
+            });
         }
         let declared_body_bytes = response.content_length();
         let raw_body = response.text().await.map_err(|_| Error::Calendar)?;
-        let received_at = Utc::now();
+        let received_at = self.now();
         Ok(broker_finam::PrimaryScheduleSnapshotV1 {
             endpoint: format!(
                 "https://api.finam.ru/v1/assets/{}/schedule",
@@ -158,7 +167,10 @@ impl Wire {
             .await
             .map_err(|_| Error::AuthUnavailable)?;
         if response.status() != 200 {
-            return Err(Error::AuthBinding);
+            return Err(match response.status().as_u16() {
+                408 | 429 | 500 | 502 | 503 | 504 => Error::AuthUnavailable,
+                _ => Error::AuthBinding,
+            });
         }
         let raw: Value = response.json().await.map_err(|_| Error::AuthBinding)?;
         let token = AccessToken::new(raw["token"].as_str().ok_or(Error::AuthBinding)?);
@@ -170,7 +182,10 @@ impl Wire {
             .await
             .map_err(|_| Error::AuthUnavailable)?;
         if response.status() != 200 {
-            return Err(Error::AuthBinding);
+            return Err(match response.status().as_u16() {
+                408 | 429 | 500 | 502 | 503 | 504 => Error::AuthUnavailable,
+                _ => Error::AuthBinding,
+            });
         }
         let details = response.json().await.map_err(|_| Error::AuthBinding)?;
         Ok((token, details))
@@ -181,6 +196,9 @@ impl Wire {
         token: &AccessToken,
         plan: &ClosedM1RequestPlan,
     ) -> Result<ClosedM1SnapshotEvidenceV1> {
+        // M10 retained proof admission deliberately uses the real wall clock.
+        // Keep its actual loopback collection times; the controlled source clock
+        // changes session phase, never the canonical Slot validator.
         let requested_at = Utc::now();
         let response = self
             .http
@@ -198,7 +216,11 @@ impl Wire {
             .await
             .map_err(|_| Error::Read)?;
         if response.status() != 200 {
-            return Err(Error::Protocol);
+            return Err(match response.status().as_u16() {
+                408 | 429 | 500 | 502 | 503 | 504 => Error::UpstreamUnavailable,
+                401 | 403 => Error::AuthBinding,
+                _ => Error::Protocol,
+            });
         }
         let declared_body_bytes = response.content_length();
         let raw_body = response.text().await.map_err(|_| Error::Protocol)?;
@@ -233,11 +255,13 @@ impl Wire {
         tokio_tungstenite::connect_async(&self.ws_origin)
             .await
             .map(|x| x.0)
-            .map_err(|_| Error::Connect)
+            .map_err(socket_error)
     }
 }
 
 struct State {
+    clock: crate::availability::Clock,
+    night: night::Controls,
     cut: i64,
     stage: AtomicUsize,
     auth_calls: AtomicUsize,
@@ -267,12 +291,17 @@ impl Drop for Fixture {
 }
 impl Fixture {
     async fn start() -> Self {
+        Self::start_with_clock(crate::availability::Clock::default()).await
+    }
+    async fn start_with_clock(clock: crate::availability::Clock) -> Self {
         let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http_origin = format!("http://{}", http.local_addr().unwrap());
         let ws_origin = format!("ws://{}", ws.local_addr().unwrap());
         let state = Arc::new(State {
-            cut: (Utc::now().timestamp_millis() - 1000).div_euclid(60000) * 60000,
+            cut: (clock.now() - 1000).div_euclid(60000) * 60000,
+            clock: clock.clone(),
+            night: Default::default(),
             stage: AtomicUsize::new(0),
             auth_calls: AtomicUsize::new(0),
             history_calls: AtomicUsize::new(0),
@@ -308,6 +337,7 @@ impl Fixture {
             }
         });
         let wire = Arc::new(Wire {
+            clock: clock.clone(),
             http: reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -318,9 +348,11 @@ impl Fixture {
             ws_origin,
         });
         let upstream = Arc::new(Upstream {
-            auth: Auth::new(
+            calendars: Default::default(),
+            auth: Auth::with_clock(
                 SecretToken::new("dummy-fixture-not-a-real-key"),
                 "fixture-selected".into(),
+                clock,
             )
             .unwrap(),
             account: "fixture-selected".into(),
@@ -372,6 +404,25 @@ async fn http_peer(mut socket: TcpStream, state: Arc<State>) {
     let head = String::from_utf8_lossy(&request[..header_end]);
     let first = head.lines().next().unwrap();
     let parts: Vec<_> = first.split_whitespace().collect();
+    if state.night.enabled.load(Ordering::SeqCst) {
+        state.night.requests.fetch_add(1, Ordering::SeqCst);
+        let auth = parts[1].starts_with("/v1/sessions");
+        let symbol = parts[1].split('/').nth(3).unwrap_or_default();
+        let down = if auth {
+            state.night.auth_down.load(Ordering::SeqCst)
+        } else {
+            state.night.unavailable(symbol)
+        };
+        if down {
+            let raw = b"HTTP/1.1 503 fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(raw).await;
+            return;
+        }
+        if parts[1].contains("/bars") && state.night.hang_history.load(Ordering::SeqCst) {
+            state.history_entered.notify_one();
+            state.history_release.notified().await;
+        }
+    }
     let response = match (parts[0], parts[1]) {
         ("POST", "/v1/sessions") => {
             let body: Value =
@@ -385,8 +436,8 @@ async fn http_peer(mut socket: TcpStream, state: Arc<State>) {
         }
         ("POST", "/v1/sessions/details") => {
             let n = state.auth_calls.load(Ordering::SeqCst);
-            json!({"readonly":true,"account_ids":["fixture-other","fixture-selected"],
-                "expires_at":DateTime::<Utc>::from_timestamp_millis(Utc::now().timestamp_millis()+900000+n as i64*1000).unwrap().to_rfc3339(),
+            json!({"readonly":!state.night.invalid_auth.load(Ordering::SeqCst),"account_ids":["fixture-other","fixture-selected"],
+                "expires_at":DateTime::<Utc>::from_timestamp_millis(state.clock.now()+900000+n as i64*1000).unwrap().to_rfc3339(),
                 "md_permissions":[{"mic":"RTSX","delay_minutes":0,"quote_level":"QUOTE_LEVEL_DEPTH_OF_MARKET"}]})
         }
         ("GET", path) if path.starts_with("/v1/instruments/") => {
@@ -459,6 +510,20 @@ async fn http_peer(mut socket: TcpStream, state: Arc<State>) {
                 .filter(|t| *t >= start && *t < end)
                 .map(bar)
                 .collect();
+            if state.night.enabled.load(Ordering::SeqCst) {
+                rows = (start
+                    ..end.min((state.clock.now() - 1000).div_euclid(60000) * 60000 - 60000))
+                    .step_by(60000)
+                    .filter(|t| state.night.permits(*t))
+                    .map(bar)
+                    .collect();
+                if state.night.empty_history.load(Ordering::SeqCst) {
+                    rows.clear();
+                }
+                if state.night.bad_history.load(Ordering::SeqCst) && !rows.is_empty() {
+                    rows[0]["close"]["value"] = "NaN".into();
+                }
+            }
             if matches!(state.http_mode.load(Ordering::SeqCst), 4 | 8) {
                 let base = crate::m10::calendar::day_start(Utc::now().timestamp_millis()).unwrap()
                     - 86400000
@@ -515,13 +580,25 @@ async fn http_peer(mut socket: TcpStream, state: Arc<State>) {
             }
         }
         ("GET", path) if path.starts_with("/v1/assets/") && path.ends_with("/schedule") => {
-            let base = crate::m10::calendar::day_start(Utc::now().timestamp_millis()).unwrap()
-                - 86400000
+            if state.night.enabled.load(Ordering::SeqCst) {
+                let mut value = state.night.schedule.lock().unwrap().clone().unwrap();
+                value["symbol"] = path.split('/').nth(3).unwrap().into();
+                let body = serde_json::to_vec(&value).unwrap();
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(header.as_bytes()).await.unwrap();
+                socket.write_all(&body).await.unwrap();
+                return;
+            }
+            let base = crate::m10::calendar::day_start(state.clock.now()).unwrap() - 86400000
                 + 10 * 3600000;
+            let current = state.cut.div_euclid(600000) * 600000 - 600000;
             json!({"symbol":path.split('/').nth(3).unwrap(),"sessions":[{"type":if state.http_mode.load(Ordering::SeqCst)==5{"UNKNOWN_SESSION"}else{"CORE_TRADING"},"interval":{
                 "start_time":DateTime::<Utc>::from_timestamp_millis(base).unwrap().to_rfc3339(),
                 "end_time":DateTime::<Utc>::from_timestamp_millis(base+if state.http_mode.load(Ordering::SeqCst)==8{2400000}else{1800000}).unwrap().to_rfc3339(),
-            }}]})
+            }},{"type":"CORE_TRADING","interval":{"start_time":DateTime::<Utc>::from_timestamp_millis(current).unwrap().to_rfc3339(),"end_time":DateTime::<Utc>::from_timestamp_millis(current+7200000).unwrap().to_rfc3339()}}]})
         }
         _ => panic!("unexpected fixture HTTP method/path"),
     };
@@ -715,7 +792,21 @@ async fn ws_peer(socket: TcpStream, state: Arc<State>) {
         }
         return;
     }
-    let label = state.cut - if connection == 1 { 120000 } else { 60000 };
+    if state.night.enabled.load(Ordering::SeqCst)
+        && (state.night.unavailable(symbol) || state.night.control_only.load(Ordering::SeqCst))
+    {
+        let _ = ws
+            .send(Message::Text(
+                json!({"type":"EVENT","eventInfo":{"event":"CONNECTION_CLOSED"}}).to_string(),
+            ))
+            .await;
+        return;
+    }
+    let label = if state.night.enabled.load(Ordering::SeqCst) {
+        (state.clock.now() - 1000).div_euclid(60000) * 60000 - 60000
+    } else {
+        state.cut - if connection == 1 { 120000 } else { 60000 }
+    };
     let mut candle = bar(label);
     if symbol == "RIZ6@RTSX" {
         for (key, value) in [
@@ -727,10 +818,33 @@ async fn ws_peer(socket: TcpStream, state: Arc<State>) {
             candle[key]["value"] = value.into();
         }
     }
-    ws.send(Message::Text(json!({"type":"DATA","subscriptionType":"BARS","subscriptionKey":format!("fixture-binding-{connection}"),
-        "payload":{"symbol":symbol,"timeframe":"TIME_FRAME_M1","bars":[candle]}}).to_string())).await.unwrap();
+    let rows = if state.night.enabled.load(Ordering::SeqCst)
+        && (!state.night.permits(label) || state.night.suppress_data.load(Ordering::SeqCst))
+    {
+        Vec::new()
+    } else {
+        vec![candle]
+    };
+    if !rows.is_empty() {
+        ws.send(Message::Text(json!({"type":"DATA","subscriptionType":"BARS","subscriptionKey":format!("fixture-binding-{connection}"),
+        "payload":{"symbol":symbol,"timeframe":"TIME_FRAME_M1","bars":rows}}).to_string())).await.unwrap();
+    }
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut last_sent = if state.night.suppress_data.load(Ordering::SeqCst) {
+        label - 60000
+    } else {
+        label
+    };
     loop {
         tokio::select! {
+            _=tick.tick(),if state.night.enabled.load(Ordering::SeqCst)=>{
+                let through=(state.clock.now()-1000).div_euclid(60000)*60000-60000;
+                if through>last_sent && !state.night.suppress_data.load(Ordering::SeqCst) {
+                    let rows:Vec<_>=((last_sent+60000)..=through).step_by(60000).filter(|t|state.night.permits(*t)).map(|t|{let mut b=bar(t);if symbol=="RIZ6@RTSX"{for (k,v) in [("open","2000"),("high","2020"),("low","1990"),("close","2010")]{b[k]["value"]=v.into();}}b}).collect();
+                    let frame=json!({"type":"DATA","subscriptionType":"BARS","subscriptionKey":format!("fixture-binding-{connection}"),"payload":{"symbol":symbol,"timeframe":"TIME_FRAME_M1","bars":rows}});
+                    if !frame["payload"]["bars"].as_array().unwrap().is_empty() && ws.send(Message::Text(frame.to_string())).await.is_err(){return}last_sent=through;
+                }
+            },
             _=state.disconnect.notified()=>{state.stage.store(1,Ordering::SeqCst);let _=ws.close(None).await;return},
             message=ws.next()=>match message {
                 Some(Ok(Message::Ping(_)))if ws.flush().await.is_err()=>return,
@@ -816,7 +930,7 @@ async fn driver_http_ws_redis_reconnect_resync_and_restart() {
         && v["details"]["cursor_open_ms"] == before.open_ms));
     assert!(lines.iter().any(|v| v["event"] == "READY"
         && v["connection_generation"] == 2
-        && v["details"]["fresh_bar_observed"] == false));
+        && v["details"]["fresh_bar_observed"] == true));
     // Same auth binding survives a new subscription; only one actual issuance.
     assert_eq!(fixture.state.auth_calls.load(Ordering::SeqCst), 1);
     assert!(fixture.state.history_calls.load(Ordering::SeqCst) >= 2);
@@ -835,6 +949,7 @@ async fn driver_http_ws_redis_reconnect_resync_and_restart() {
     // Fresh worker and Auth state, same Redis namespace. No test resets cursor.
     let wire = fixture.upstream.wire.clone();
     let restarted = Arc::new(Upstream {
+        calendars: Default::default(),
         auth: Auth::new(
             SecretToken::new("dummy-fixture-not-a-real-key"),
             "fixture-selected".into(),

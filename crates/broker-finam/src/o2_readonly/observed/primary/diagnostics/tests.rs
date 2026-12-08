@@ -146,3 +146,64 @@ fn diagnosed_unknown_and_every_validation_reason_are_non_retryable() {
         assert!(!e.retryable());
     }
 }
+
+#[tokio::test]
+async fn safe_transport_diagnostics_distinguish_refused_tls_and_unknown_without_text() {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let e = client
+        .get(format!("http://{address}/private-credential-sentinel"))
+        .send()
+        .await
+        .unwrap_err();
+    let r = PrimaryGetRejection::transport(e, false, &Default::default());
+    assert!(r.retryable());
+    assert_eq!(r.reason, PrimaryGetReason::Connect);
+    assert!(r
+        .metadata
+        .transport
+        .as_ref()
+        .unwrap()
+        .io
+        .iter()
+        .any(|e| e.kind == "ConnectionRefused"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut b = [0; 4096];
+        let _ = s.read(&mut b).await;
+        let _ = s
+            .write_all(b"not a TLS handshake private-credential-sentinel")
+            .await;
+    });
+    let e = client
+        .get(format!("https://{address}/private-credential-sentinel"))
+        .send()
+        .await
+        .unwrap_err();
+    peer.await.unwrap();
+    let tls = PrimaryGetRejection::transport(e, false, &Default::default());
+    assert!(!tls.retryable());
+    assert_eq!(tls.reason, PrimaryGetReason::UnknownTransport);
+    let e = client
+        .get("not a url private-credential-sentinel")
+        .send()
+        .await
+        .unwrap_err();
+    let unknown = PrimaryGetRejection::transport(e, false, &Default::default());
+    assert!(!unknown.retryable());
+    for r in [r, tls, unknown] {
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(!json.contains("private-credential-sentinel"));
+        assert!(json.len() < 1400);
+        let t = r.metadata.transport.unwrap();
+        assert!(t.io.len() <= 8 && t.source_depth <= 8);
+    }
+}

@@ -157,6 +157,7 @@ async fn fixture_driver_process() {
     );
     c.validate().unwrap();
     let upstream = Arc::new(Upstream {
+        calendars: Default::default(),
         auth: Auth::new(
             SecretToken::new("dummy-fixture-not-a-real-key"),
             "fixture-selected".into(),
@@ -164,6 +165,7 @@ async fn fixture_driver_process() {
         .unwrap(),
         account: "fixture-selected".into(),
         wire: Some(Arc::new(Wire {
+            clock: Default::default(),
             http: reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -317,12 +319,30 @@ async fn actual_gateway_m10_session_restart_and_eod() {
 async fn m10_calendar_hold_does_not_stop_m1_reconnect() {
     let url = std::env::var("FINAM_MD_TEST_REDIS_URL").unwrap();
     let fixture = Fixture::start().await;
-    fixture.state.http_mode.store(5, Ordering::SeqCst);
     let mut c = config(
         url,
         &format!("driver-process-fixture-cal-hold-{}", std::process::id()),
     );
     c.m10 = true;
+    // Both M1 and M10 now require valid source Schedule. An invalid shared
+    // Schedule cannot be used to claim a healthy M1. Isolate a genuine M10
+    // Plan mismatch instead: current Schedule remains structurally valid.
+    let i = ShadowInstrument::Imoexf;
+    let g = fixture.upstream.grant().await.unwrap();
+    let raw = fixture.upstream.schedule(i, &g.token).await.unwrap();
+    let cal = crate::m10::calendar::Calendar::admit(raw, i, Utc::now().timestamp_millis()).unwrap();
+    let plan = cal.plan(*cal.days.keys().next().unwrap()).unwrap().unwrap();
+    let db = crate::m10::store::Store::new(
+        Publisher::connect(&c.redis_url, &c.prefix(), i)
+            .await
+            .unwrap(),
+        &c.prefix(),
+        i,
+    );
+    db.append_session(&crate::m10::store::Session::Plan(plan))
+        .await
+        .unwrap();
+    fixture.state.http_mode.store(8, Ordering::SeqCst);
     let wire = fixture.upstream.wire.as_ref().unwrap();
     let mut child = Process::start(&c, wire);
     let held = child.event("SOURCE_HOLD").await;

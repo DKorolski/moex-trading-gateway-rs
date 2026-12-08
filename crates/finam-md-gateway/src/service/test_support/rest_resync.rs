@@ -171,7 +171,7 @@ async fn rest_resync_missing_known_is_integrity_not_protocol_or_retry() {
 
 #[tokio::test]
 #[ignore = "requires disposable local Redis"]
-async fn rest_resync_persistent_transient_uses_original_600s_budget() {
+async fn rest_resync_persistent_availability_waits_without_refilling_or_faking_gap_progress() {
     let (f, c, j) = setup("exhaustion", 101).await;
     let (p, row) = prefix(&c, f.state.cut - 180000).await;
     let (stop, rx) = watch::channel(false);
@@ -180,14 +180,19 @@ async fn rest_resync_persistent_transient_uses_original_600s_budget() {
         f.upstream.clone(),
         ShadowInstrument::Imoexf,
         j.clone(),
-        stop,
+        stop.clone(),
         rx,
     ));
     resilience::wait_event(&j, "BACKOFF").await;
     tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(600)).await;
-    assert_eq!(task.await.unwrap().err(), Some(Error::RecoveryExhausted));
+    tokio::time::advance(Duration::from_secs(700)).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!task.is_finished());
     tokio::time::resume();
+    stop.send(true).unwrap();
+    task.await.unwrap().unwrap();
     assert_eq!(p.checkpoint().await.unwrap(), Some(row));
     assert!(!j.fixture_lines().iter().any(|v| v["event"] == "READY"));
 }

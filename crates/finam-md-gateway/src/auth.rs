@@ -3,15 +3,18 @@ use crate::{Error, Result};
 use broker_finam::{
     AccessToken, FinamError, FinamErrorKind, FinamRestClient, SecretToken, TokenDetailsResponse,
 };
-use chrono::{DateTime, Utc};
+use chrono::DateTime;
+#[cfg(test)]
+use chrono::Utc;
 use std::{
     sync::{
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
         Arc,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 #[derive(Clone)]
 pub struct Grant {
     pub token: AccessToken,
@@ -32,20 +35,48 @@ pub struct Auth {
     account: String,
     state: Mutex<State>,
     validated_until: AtomicI64,
+    validated_generation: AtomicU64,
+    clock: crate::availability::Clock,
+    transient_diagnostics: AtomicU64,
+    terminal_diagnostics: AtomicU64,
 }
 pub fn classify(e: FinamError) -> Error {
+    if let FinamError::Http(error) = e {
+        let r = broker_finam::PrimaryGetRejection::transport(error, false, &Default::default());
+        return if r.retryable() {
+            Error::AuthUnavailable
+        } else {
+            Error::AuthBinding
+        };
+    }
     match e.kind() {
         FinamErrorKind::TransportTimeout
-        | FinamErrorKind::TransportConnect
-        | FinamErrorKind::TransportHttp
         | FinamErrorKind::ApiTimeout
-        | FinamErrorKind::ApiServer
         | FinamErrorKind::ApiRateLimited => Error::AuthUnavailable,
+        FinamErrorKind::ApiServer
+            if matches!(
+                e,
+                FinamError::Api {
+                    status: 500 | 502 | 503 | 504,
+                    ..
+                }
+            ) =>
+        {
+            Error::AuthUnavailable
+        }
         _ => Error::AuthBinding,
     }
 }
 impl Auth {
     pub fn new(secret: SecretToken, account: String) -> Result<Arc<Self>> {
+        Self::with_clock(secret, account, crate::availability::Clock::default())
+    }
+    pub(crate) fn with_clock(
+        secret: SecretToken,
+        account: String,
+        clock: crate::availability::Clock,
+    ) -> Result<Arc<Self>> {
+        let now = clock.now();
         Ok(Arc::new(Self {
             client: FinamRestClient::shadow_auth_client().map_err(|_| Error::Config)?,
             secret,
@@ -53,24 +84,69 @@ impl Auth {
             state: Mutex::new(State {
                 grant: None,
                 held: false,
-                last_wall: Utc::now().timestamp_millis(),
+                last_wall: now,
                 generation: 0,
                 last_expiry: None,
             }),
             validated_until: AtomicI64::new(0),
+            validated_generation: AtomicU64::new(0),
+            clock,
+            transient_diagnostics: AtomicU64::new(0),
+            terminal_diagnostics: AtomicU64::new(0),
         }))
+    }
+    pub(crate) fn now(&self) -> i64 {
+        self.clock.now()
+    }
+    pub(crate) fn generation(&self) -> u64 {
+        self.validated_generation.load(Ordering::SeqCst)
     }
     pub async fn grant(&self) -> Result<Grant> {
         self.get_with(|| async {
-            let r = self.client.auth(&self.secret).await.map_err(classify)?;
+            let r = self
+                .client
+                .auth(&self.secret)
+                .await
+                .map_err(|e| self.reject(e, "ISSUANCE"))?;
             let d = self
                 .client
                 .token_details_typed(&r.token)
                 .await
-                .map_err(classify)?;
+                .map_err(|e| self.reject(e, "TOKEN_DETAILS"))?;
             Ok((r.token, d))
         })
         .await
+    }
+    fn reject(&self, error: FinamError, stage: &'static str) -> Error {
+        use std::io::Write;
+        let transport = if let FinamError::Http(ref error) = error {
+            Some(broker_finam::PrimaryGetRejection::transport_diagnostic(
+                error,
+            ))
+        } else {
+            None
+        };
+        let status = if let FinamError::Api { status, .. } = &error {
+            Some(*status)
+        } else {
+            None
+        };
+        let result = classify(error);
+        let budget = if result == Error::AuthUnavailable {
+            &self.transient_diagnostics
+        } else {
+            &self.terminal_diagnostics
+        };
+        if budget
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < 16).then_some(n + 1)
+            })
+            .is_ok()
+        {
+            let value = serde_json::json!({"schema":"finam.md.auth-diagnostic.v1","pid":std::process::id(),"at_ms":self.now(),"stage":stage,"shared_auth_generation":self.generation(),"reason":result,"http_status":status,"transport":transport});
+            let _ = writeln!(std::io::stderr().lock(), "{value}");
+        }
+        result
     }
     /// Established DATA may not outlive the last verified provider expiry if
     /// renewal is unavailable. Atomic read never blocks publication on HTTP.
@@ -85,7 +161,7 @@ impl Auth {
         let mut s = tokio::time::timeout(Duration::from_secs(5), self.state.lock())
             .await
             .map_err(|_| Error::AuthUnavailable)?;
-        let now = Utc::now().timestamp_millis();
+        let now = self.now();
         if s.held {
             return Err(Error::AuthBinding);
         }
@@ -119,7 +195,7 @@ impl Auth {
                 return Err(e);
             }
         };
-        let end = Utc::now().timestamp_millis();
+        let end = self.now();
         if end < now {
             s.held = true;
             self.validated_until.store(0, Ordering::SeqCst);
@@ -141,6 +217,8 @@ impl Auth {
         s.last_expiry = Some(g.expires_at_ms);
         self.validated_until
             .store(g.expires_at_ms, Ordering::SeqCst);
+        self.validated_generation
+            .store(g.generation, Ordering::SeqCst);
         s.grant = Some(g.clone());
         s.last_wall = end;
         s.held = false;
@@ -192,6 +270,43 @@ pub(crate) fn fixture_grant() -> Grant {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn auth_http_allowlist_is_closed_and_diagnostics_have_separate_caps() {
+        let a = Auth::new(
+            SecretToken::new("dummy-private-auth"),
+            "fixture-selected".into(),
+        )
+        .unwrap();
+        for code in [401, 403, 408, 429, 500, 501, 502, 503, 504, 599] {
+            let error = FinamError::Api {
+                status: code,
+                body_kind: Some("private-must-not-log".into()),
+                body_keys: vec![],
+                body_len: 99,
+                body_sha256: "a".repeat(64),
+            };
+            let expected = if matches!(code, 408 | 429 | 500 | 502 | 503 | 504) {
+                Error::AuthUnavailable
+            } else {
+                Error::AuthBinding
+            };
+            assert_eq!(a.reject(error, "TOKEN_DETAILS"), expected);
+        }
+        for _ in 0..50 {
+            let _ = a.reject(
+                FinamError::Api {
+                    status: 503,
+                    body_kind: None,
+                    body_keys: vec![],
+                    body_len: 0,
+                    body_sha256: String::new(),
+                },
+                "ISSUANCE",
+            );
+        }
+        assert_eq!(a.transient_diagnostics.load(Ordering::SeqCst), 16);
+        assert_eq!(a.terminal_diagnostics.load(Ordering::SeqCst), 4);
+    }
     #[tokio::test]
     async fn unavailable_refresh_never_extends_verified_session_expiry() {
         let a = Auth::new(SecretToken::new("fixture-only"), "selected".into()).unwrap();
