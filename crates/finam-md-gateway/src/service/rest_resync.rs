@@ -181,7 +181,7 @@ pub(super) fn admit(
     j: &Journal,
     d: Diagnostic,
 ) -> Result<AdmittedClosedM1Snapshot> {
-    admit_at(i, e, plan, j, d, Utc::now().timestamp_millis())
+    admit_at(i, e, plan, j, d, Utc::now())
 }
 pub(super) fn admit_at(
     i: ShadowInstrument,
@@ -189,19 +189,13 @@ pub(super) fn admit_at(
     plan: &ClosedM1RequestPlan,
     j: &Journal,
     mut d: Diagnostic,
-    now: i64,
+    now: DateTime<Utc>,
 ) -> Result<AdmittedClosedM1Snapshot> {
     if e.parts.is_empty() {
         reject(j, d, Error::Protocol)?;
         return Err(Error::Protocol);
     }
-    AdmittedClosedM1Snapshot::admit_for(
-        i,
-        e,
-        plan,
-        DateTime::<Utc>::from_timestamp_millis(now).ok_or(Error::Clock)?,
-    )
-    .map_err(|e| {
+    AdmittedClosedM1Snapshot::admit_for(i, e, plan, now).map_err(|e| {
         d.reason = Reason::Snapshot(e.into());
         match reject(j, d, Error::Protocol) {
             Ok(()) => Error::Protocol,

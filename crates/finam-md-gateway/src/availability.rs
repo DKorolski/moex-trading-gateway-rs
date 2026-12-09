@@ -15,6 +15,16 @@ pub(crate) struct Clock {
     frozen: bool,
 }
 impl Clock {
+    #[cfg(test)]
+    pub(crate) fn rest_now(&self) -> chrono::DateTime<chrono::Utc> {
+        // Controlled night fixtures use the same logical clock for collection
+        // and admission. Ordinary loopback REST keeps full wall-clock precision.
+        if self.anchor.is_some() {
+            return chrono::DateTime::from_timestamp_millis(self.now())
+                .expect("valid controlled fixture clock");
+        }
+        chrono::Utc::now()
+    }
     pub(crate) fn now(&self) -> i64 {
         #[cfg(test)]
         if let Some((wall, mono)) = self.anchor {

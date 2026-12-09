@@ -12,6 +12,7 @@ mod night;
 mod p2;
 mod process;
 mod resilience;
+mod rest_precision;
 mod rest_resync;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::{
@@ -28,6 +29,9 @@ pub(super) struct Wire {
     ws_origin: String,
 }
 impl Wire {
+    pub(super) fn rest_now(&self) -> DateTime<Utc> {
+        self.clock.rest_now()
+    }
     fn now(&self) -> DateTime<Utc> {
         DateTime::from_timestamp_millis(self.clock.now()).unwrap()
     }
@@ -40,7 +44,7 @@ impl Wire {
         plan: &ClosedM1RequestPlan,
         meta: &mut PrimaryGetMetadata,
     ) -> std::result::Result<ClosedM1SnapshotEvidenceV1, PrimaryGetRejection> {
-        let requested_at = self.now();
+        let requested_at = self.rest_now();
         *meta = PrimaryGetMetadata {
             requested_at_ms: Some(requested_at.timestamp_millis()),
             ..Default::default()
@@ -91,7 +95,7 @@ impl Wire {
                 meta,
             )
         })?;
-        let received_at = self.now();
+        let received_at = self.rest_now();
         meta.observed_at_ms = Some(received_at.timestamp_millis());
         Ok(ClosedM1SnapshotEvidenceV1 {
             policy: OBSERVED_M1_POLICY_V1.into(),

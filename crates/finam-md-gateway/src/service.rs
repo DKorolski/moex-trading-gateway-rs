@@ -72,6 +72,16 @@ impl Upstream {
     pub(crate) fn now(&self) -> i64 {
         self.auth.now()
     }
+    fn rest_admission_now(&self) -> DateTime<Utc> {
+        #[cfg(test)]
+        if let Some(wire) = &self.wire {
+            return wire.rest_now();
+        }
+        // The REST collector retains full DateTime precision. Rounding this
+        // later sample to milliseconds can put it BEFORE an already received
+        // response in the same millisecond. Telemetry may still use millis.
+        Utc::now()
+    }
     pub(crate) fn auth_generation(&self) -> u64 {
         self.auth.generation()
     }
@@ -1114,7 +1124,14 @@ async fn resync(
         let received = evidence.parts.first().map(|p| p.received_at);
         let diagnostic =
             rest_resync::Diagnostic::snapshot(i, gen, g.generation, attempt, &plan, &evidence);
-        let admitted = rest_resync::admit_at(i, evidence, &plan, j, diagnostic.clone(), a.now())?;
+        let admitted = rest_resync::admit_at(
+            i,
+            evidence,
+            &plan,
+            j,
+            diagnostic.clone(),
+            a.rest_admission_now(),
+        )?;
         let received = received.ok_or(Error::Protocol)?; // admit above diagnoses missing parts
         if known.iter().any(|r| {
             !admitted
