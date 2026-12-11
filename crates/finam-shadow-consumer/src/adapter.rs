@@ -146,6 +146,16 @@ pub struct DayAuthority {
 }
 impl VerifiedDay {
     pub fn validate(binding: &Binding, raw: DayExport) -> Result<Self> {
+        Self::validate_instrument(binding, raw, ShadowInstrument::Imoexf)
+    }
+
+    // The deployed IMOEXF entry above remains fixed. Additional offline
+    // consumers select their own compile-time instrument explicitly.
+    pub(crate) fn validate_instrument(
+        binding: &Binding,
+        raw: DayExport,
+        instrument: ShadowInstrument,
+    ) -> Result<Self> {
         binding.validate()?;
         ensure!(
             raw.descriptor_payload.len() < 4096
@@ -180,8 +190,8 @@ impl VerifiedDay {
         };
         checked(plan.validate())?;
         ensure!(
-            plan.instrument == ShadowInstrument::Imoexf,
-            "V1 is IMOEXF only"
+            plan.instrument == instrument,
+            "foreign Plan instrument"
         );
         let mut slots = vec![];
         let mut chain = digest(b"finam.md.m10-prefix.v1");
@@ -301,6 +311,9 @@ impl VerifiedDay {
     }
     pub fn plan_sha256(&self) -> Result<String> {
         checked(self.plan.fingerprint())
+    }
+    pub(crate) fn labels(&self) -> &[i64] {
+        &self.plan.labels
     }
     pub fn role(&self, index: usize, profile: Profile) -> Result<Role> {
         let slot = self.slots.get(index).context("missing canonical slot")?;

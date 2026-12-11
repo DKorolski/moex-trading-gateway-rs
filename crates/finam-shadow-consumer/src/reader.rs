@@ -5,6 +5,7 @@ use crate::{
     contract::{session::Session, Slot},
     strict,
 };
+use broker_finam::ShadowInstrument;
 use chrono::{Duration, NaiveDate};
 use redis::{aio::MultiplexedConnection, FromRedisValue};
 use serde::de::DeserializeOwned;
@@ -45,6 +46,8 @@ struct Witness {
 pub struct Reader {
     url: String,
     binding: Binding,
+    instrument: ShadowInstrument,
+    lane: &'static str,
     connection: Option<MultiplexedConnection>,
     pub successful_connections: u64,
     #[cfg(test)]
@@ -52,6 +55,17 @@ pub struct Reader {
 }
 impl Reader {
     pub fn new(url: String, binding: Binding) -> anyhow::Result<Self> {
+        Self::for_lane(url, binding, ShadowInstrument::Imoexf, "imoexf")
+    }
+    pub(crate) fn for_usdrubf(url: String, binding: Binding) -> anyhow::Result<Self> {
+        Self::for_lane(url, binding, ShadowInstrument::Usdrubf, "usdrubf")
+    }
+    fn for_lane(
+        url: String,
+        binding: Binding,
+        instrument: ShadowInstrument,
+        lane: &'static str,
+    ) -> anyhow::Result<Self> {
         binding.validate()?;
         let info = redis::Client::open(url.as_str())?
             .get_connection_info()
@@ -64,6 +78,8 @@ impl Reader {
         Ok(Self {
             url,
             binding,
+            instrument,
+            lane,
             connection: None,
             successful_connections: 0,
             #[cfg(test)]
@@ -87,6 +103,11 @@ impl Reader {
     }
     pub async fn connection_generation(&mut self) -> Result<u64> {
         self.connect().await?;
+        Ok(self.successful_connections)
+    }
+    /// One bounded, read-only dataset/tail witness. No day or history scan.
+    pub(crate) async fn canonical_generation(&mut self) -> Result<u64> {
+        self.witness().await?;
         Ok(self.successful_connections)
     }
     async fn query<T: FromRedisValue>(&mut self, cmd: redis::Cmd) -> Result<T> {
@@ -121,15 +142,15 @@ impl Reader {
             .cmd("GET")
             .arg(format!("{root}:started"))
             .cmd("GET")
-            .arg(format!("{root}:imoexf:m10-frontier"))
+            .arg(format!("{root}:{}:m10-frontier", self.lane))
             .cmd("XREVRANGE")
-            .arg(format!("{root}:imoexf:m10"))
+            .arg(format!("{root}:{}:m10", self.lane))
             .arg("+")
             .arg("-")
             .arg("COUNT")
             .arg(1)
             .cmd("XREVRANGE")
-            .arg(format!("{root}:imoexf:sessions"))
+            .arg(format!("{root}:{}:sessions", self.lane))
             .arg("+")
             .arg("-")
             .arg("COUNT")
@@ -174,7 +195,7 @@ impl Reader {
     }
     async fn range(&mut self, suffix: &str, start: &str, end: &str, count: usize) -> Result<Rows> {
         let mut cmd = redis::cmd("XRANGE");
-        cmd.arg(format!("{}:imoexf:{suffix}", self.root()))
+        cmd.arg(format!("{}:{}:{suffix}", self.root(), self.lane))
             .arg(start)
             .arg(end)
             .arg("COUNT")
@@ -268,7 +289,7 @@ impl Reader {
             frontier: before.frontier,
             latest_m10_tail: tail,
         };
-        VerifiedDay::validate(&self.binding, raw.clone())
+        VerifiedDay::validate_instrument(&self.binding, raw.clone(), self.instrument)
             .map_err(|_| ReadError::Corrupt("day_validation"))?;
         Ok(raw)
     }

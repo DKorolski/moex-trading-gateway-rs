@@ -6,6 +6,7 @@ mod contract;
 pub mod journal;
 pub mod reader;
 pub mod runtime;
+pub mod standalone;
 mod strict;
 pub use finam_md_gateway::digest;
 

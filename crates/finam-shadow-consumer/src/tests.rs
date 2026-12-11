@@ -24,6 +24,8 @@ use std::{
 
 #[path = "tests/redis.rs"]
 mod redis_tests;
+#[path = "tests/usd_reference.rs"]
+mod usd_reference_tests;
 
 #[test]
 fn restart_requires_exact_context_and_preserves_accepted_eod() {
@@ -482,8 +484,17 @@ fn export_prices(
     empty: Option<usize>,
     prices: Option<&[&str]>,
 ) -> DayExport {
+    export_lane(ShadowInstrument::Imoexf, day, count, sealed, empty, prices)
+}
+fn export_lane(
+    instrument: ShadowInstrument,
+    day: NaiveDate,
+    count: usize,
+    sealed: bool,
+    empty: Option<usize>,
+    prices: Option<&[&str]>,
+) -> DayExport {
     let (b, descriptor) = binding();
-    let instrument = ShadowInstrument::Imoexf;
     let received = dt(ms(day, 6, 40));
     let body=json!({"symbol":instrument.venue_symbol(),"sessions":[
         {"type":"OPENING_AUCTION","interval":{"start_time":dt(ms(day,6,50)).to_rfc3339(),"end_time":dt(ms(day,7,0)).to_rfc3339()}},

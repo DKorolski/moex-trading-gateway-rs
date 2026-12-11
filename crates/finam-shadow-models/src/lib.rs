@@ -12,6 +12,7 @@ mod ri_engine;
 pub mod ri_fixture;
 pub mod session;
 pub mod usdrubf;
+pub mod usdrubf_reference;
 
 use serde::{Deserialize, Serialize};
 
