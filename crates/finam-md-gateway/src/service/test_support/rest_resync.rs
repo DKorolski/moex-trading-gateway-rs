@@ -40,11 +40,252 @@ fn diagnostic(j: &Journal) -> Value {
         "private-invalid-json",
         "fixture-selected",
         "authorization",
+        "fixture-private-do-not-log",
     ] {
         assert!(!text.contains(private));
     }
     assert!(text.len() < 1800, "unbounded diagnostic");
     e["details"]["rest_resync"].clone()
+}
+
+#[tokio::test]
+#[ignore = "requires disposable local Redis"]
+async fn night2_ws_disconnect_opaque_connect_then_resync_and_fresh_data_without_ack() {
+    let (f, c, j) = setup("night2-reconnect", 0).await;
+    let (p, known) = prefix(&c, f.state.cut - 180000).await;
+    let (stop, rx) = watch::channel(false);
+    let task = tokio::spawn(worker(
+        c,
+        f.upstream.clone(),
+        ShadowInstrument::Imoexf,
+        j.clone(),
+        stop.clone(),
+        rx,
+    ));
+    resilience::wait_event(&j, "READY").await;
+    f.state.opaque_connect.store(1, Ordering::SeqCst);
+    f.state.disconnect.notify_one();
+    resilience::wait_event(&j, "REST_RESYNC_REJECTED").await;
+    let d = diagnostic(&j);
+    assert_eq!(d["stage"], "FETCH");
+    assert_eq!(d["reason"]["FETCH"], "UNKNOWN_TRANSPORT");
+    assert_eq!(d["retryable"], true);
+    assert_eq!(d["connection_generation"], 2);
+    assert_eq!(d["metadata"]["transport"]["is_connect"], true);
+    assert!(d["metadata"]["http_status"].is_null());
+    assert_eq!(d["metadata"]["observed_body_bytes"], 0);
+    let before = j.fixture_lines();
+    assert!(before
+        .iter()
+        .any(|e| e["event"] == "TRANSPORT_LOST" && e["connection_generation"] == 1));
+    assert!(before
+        .iter()
+        .any(|e| e["event"] == "WS_CONNECTED" && e["connection_generation"] == 2));
+    // WAIT is transition-deduped across generations: WS loss entered it,
+    // then the retryable REST reject retained it and scheduled another delay.
+    assert!(before.iter().any(|e| e["event"] == "AVAILABILITY_STATE"
+        && e["details"]["availability"]["state"] == "WAIT_UPSTREAM"));
+    assert!(before
+        .iter()
+        .any(|e| e["event"] == "BACKOFF" && e["connection_generation"] == 2));
+    assert!(!before
+        .iter()
+        .any(|e| e["event"] == "READY" && e["connection_generation"] == 2));
+    f.state.opaque_connect.store(0, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !j
+            .fixture_lines()
+            .iter()
+            .any(|e| e["event"] == "READY" && e["connection_generation"] == 3)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("fresh WS DATA after successful resync");
+    let events = j.fixture_lines();
+    let index = |name| {
+        events
+            .iter()
+            .position(|e| e["event"] == name && e["connection_generation"] == 3)
+            .unwrap()
+    };
+    assert!(index("RESYNC_COMPLETED") < index("READY") && index("BARS_RECEIVED") < index("READY"));
+    assert_eq!(
+        events[index("READY")]["details"]["fresh_bar_observed"],
+        true
+    );
+    assert!(!events.iter().any(|e| e["event"] == "SOURCE_HOLD"));
+    assert_eq!(
+        p.known_range(known.open_ms, known.close_ms).await.unwrap(),
+        vec![known]
+    );
+    stop.send(true).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable local Redis"]
+async fn night2_prolonged_opaque_connect_is_rate_limited_stop_safe_and_isolated() {
+    use crate::continuous::{
+        self,
+        tests::{config as continuous_config, policy, prepare_redis, Directory},
+        Runtime,
+    };
+    let root = Directory::new();
+    let c = Arc::new(continuous_config(
+        &root,
+        std::env::var("FINAM_MD_TEST_REDIS_URL").unwrap(),
+    ));
+    policy(&c, json!([]));
+    prepare_redis(&c).await;
+    continuous::initialize(&c).await.unwrap();
+    let runtime = Runtime::open(&c, continuous::instance_token(&c).unwrap())
+        .await
+        .unwrap();
+    let f = Fixture::start().await;
+    let i = ShadowInstrument::Imoexf;
+    let j = Arc::new(Journal::continuous(c.run_id.clone(), i, runtime.clone()));
+    f.state.opaque_connect.store(1, Ordering::SeqCst);
+    let p = Publisher::connect(&c.redis_url, &c.prefix(), i)
+        .await
+        .unwrap();
+    let (stop, rx) = watch::channel(false);
+    let task = tokio::spawn(worker(
+        c.clone(),
+        f.upstream.clone(),
+        ShadowInstrument::Imoexf,
+        j.clone(),
+        stop.clone(),
+        rx.clone(),
+    ));
+    let mut peers = Vec::new();
+    for i in [ShadowInstrument::Usdrubf, ShadowInstrument::Riz6] {
+        let log = Arc::new(Journal::continuous(c.run_id.clone(), i, runtime.clone()));
+        let peer = tokio::spawn(worker(
+            c.clone(),
+            f.upstream.clone(),
+            i,
+            log.clone(),
+            stop.clone(),
+            rx.clone(),
+        ));
+        peers.push((log, peer));
+    }
+    for (log, _) in &peers {
+        resilience::wait_event(log, "READY").await;
+    }
+    tokio::time::timeout(Duration::from_secs(7), async {
+        while j
+            .fixture_lines()
+            .iter()
+            .filter(|e| e["event"] == "BACKOFF")
+            .count()
+            < 2
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for e in j.fixture_lines().iter().filter(|e| e["event"] == "BACKOFF") {
+        assert_eq!(e["details"]["reason"], "UPSTREAM_UNAVAILABLE");
+        assert!((800..=30000).contains(&e["details"]["delay_ms"].as_u64().unwrap()));
+    }
+    runtime.snapshot().unwrap();
+    let value: Value = serde_json::from_slice(
+        &std::fs::read(c.continuous.as_ref().unwrap().state_dir.join("status.json")).unwrap(),
+    )
+    .unwrap();
+    let status = &value["body"];
+    assert_eq!(status["lines"]["imoexf:60"]["phase"], "WAIT_UPSTREAM");
+    assert_eq!(status["lines"]["usdrubf:60"]["phase"], "READY");
+    assert_eq!(status["lines"]["riz6:60"]["phase"], "READY");
+    assert_eq!(status["holds"], json!({}));
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(701)).await;
+    assert!(!task.is_finished());
+    tokio::time::resume();
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    for (_, peer) in peers {
+        peer.await.unwrap().unwrap();
+    }
+    assert!(!j.fixture_lines().iter().any(|e| matches!(
+        e["event"].as_str(),
+        Some("READY" | "RESYNC_COMPLETED" | "SOURCE_HOLD")
+    )));
+    assert_eq!(p.checkpoint().await.unwrap(), None);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable local Redis"]
+async fn night2_opaque_wait_does_not_refill_or_bypass_active_recovery() {
+    use crate::recovery::Recovery;
+    let (f, c, j) = setup("night2-budget", 0).await;
+    let (p, known) = prefix(&c, f.state.cut - 180000).await;
+    let left = Recovery::fixture_paused(Duration::from_secs(31));
+    let subscription = Recovery::default();
+    let progress = AtomicBool::new(false);
+    let i = ShadowInstrument::Imoexf;
+    f.state.opaque_connect.store(1, Ordering::SeqCst);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(701)).await;
+    tokio::time::resume();
+    assert_eq!(
+        resync(
+            &c,
+            &f.upstream,
+            &p,
+            i,
+            &j,
+            1,
+            (&progress, Some(known.open_ms), &left, &subscription)
+        )
+        .await,
+        Err(Error::UpstreamUnavailable)
+    );
+    assert_eq!(left.remaining_ms(), Some(31000));
+    f.state.opaque_connect.store(0, Ordering::SeqCst);
+    let exhausted = Recovery::fixture_paused(Duration::ZERO);
+    assert_eq!(
+        resync(
+            &c,
+            &f.upstream,
+            &p,
+            i,
+            &j,
+            2,
+            (&progress, Some(known.open_ms), &exhausted, &subscription)
+        )
+        .await,
+        Err(Error::RecoveryExhausted)
+    );
+    assert_eq!(p.checkpoint().await.unwrap(), Some(known.clone()));
+    assert!(!j
+        .fixture_lines()
+        .iter()
+        .any(|e| e["event"] == "RESYNC_COMPLETED"));
+    resync(
+        &c,
+        &f.upstream,
+        &p,
+        i,
+        &j,
+        3,
+        (&progress, Some(known.open_ms), &left, &subscription),
+    )
+    .await
+    .unwrap();
+    assert!(j
+        .fixture_lines()
+        .iter()
+        .any(|e| e["event"] == "RESYNC_COMPLETED" && e["connection_generation"] == 3));
+    assert!(!j.fixture_lines().iter().any(|e| e["event"] == "READY"));
 }
 
 #[tokio::test]

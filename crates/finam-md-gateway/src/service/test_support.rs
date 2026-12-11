@@ -27,6 +27,15 @@ pub(super) struct Wire {
     http: reqwest::Client,
     http_origin: String,
     ws_origin: String,
+    opaque_rest: Option<(reqwest::Client, Arc<AtomicUsize>)>,
+}
+struct OpaqueResolver;
+impl reqwest::dns::Resolve for OpaqueResolver {
+    fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        // Deterministic connect-stage error; no DNS traffic and no claim that
+        // the production symptom came from a resolver.
+        Box::pin(async { Err(std::io::Error::other("fixture-private-do-not-log").into()) })
+    }
 }
 impl Wire {
     pub(super) fn rest_now(&self) -> DateTime<Utc> {
@@ -49,6 +58,16 @@ impl Wire {
             requested_at_ms: Some(requested_at.timestamp_millis()),
             ..Default::default()
         };
+        if let Some((client, enabled)) = &self.opaque_rest {
+            if i == ShadowInstrument::Imoexf && enabled.load(Ordering::SeqCst) != 0 {
+                let error = client
+                    .get("http://fixture.invalid/")
+                    .send()
+                    .await
+                    .unwrap_err();
+                return Err(PrimaryGetRejection::transport(error, false, meta));
+            }
+        }
         let mut response = self
             .http
             .get(format!(
@@ -278,6 +297,7 @@ struct State {
     http_mode: AtomicUsize,
     ws_mode: AtomicUsize,
     resync_mode: AtomicUsize,
+    opaque_connect: Arc<AtomicUsize>,
     imoexf_rest_attempts: AtomicUsize,
     disconnect: Notify,
     history_entered: Notify,
@@ -317,6 +337,7 @@ impl Fixture {
             http_mode: AtomicUsize::new(0),
             ws_mode: AtomicUsize::new(0),
             resync_mode: AtomicUsize::new(0),
+            opaque_connect: Arc::new(AtomicUsize::new(0)),
             imoexf_rest_attempts: AtomicUsize::new(0),
             disconnect: Notify::new(),
             history_entered: Notify::new(),
@@ -352,6 +373,14 @@ impl Fixture {
                 .unwrap(),
             http_origin,
             ws_origin,
+            opaque_rest: Some((
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .dns_resolver(Arc::new(OpaqueResolver))
+                    .build()
+                    .unwrap(),
+                state.opaque_connect.clone(),
+            )),
         });
         let upstream = Arc::new(Upstream {
             calendars: Default::default(),

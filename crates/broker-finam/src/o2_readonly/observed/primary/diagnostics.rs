@@ -21,6 +21,7 @@ pub struct TransportDiagnostic {
     pub is_request: bool,
     pub is_body: bool,
     pub is_decode: bool,
+    pub tls_error: bool,
     pub io: Vec<IoDiagnostic>,
     pub source_depth: u8,
     pub source_truncated: bool,
@@ -36,6 +37,21 @@ impl TransportDiagnostic {
         let mut source = error.source();
         let mut io = Vec::new();
         let mut depth = 0;
+        // reqwest/hyper can nest multiple io::Error layers around rustls.
+        // Follow their payloads, not just Error::source() (which can skip one).
+        let mut tls_error = false;
+        let mut security_source = error.source();
+        for _ in 0..16 {
+            let Some(e) = security_source else { break };
+            tls_error |= e.is::<rustls::Error>();
+            security_source = if let Some(io) = e.downcast_ref::<std::io::Error>() {
+                io.get_ref()
+                    .map(|inner| inner as &dyn std::error::Error)
+                    .or_else(|| e.source())
+            } else {
+                e.source()
+            };
+        }
         while let Some(e) = source {
             if depth == 8 {
                 break;
@@ -55,9 +71,10 @@ impl TransportDiagnostic {
             is_request: error.is_request(),
             is_body: error.is_body(),
             is_decode: error.is_decode(),
+            tls_error,
             io,
             source_depth: depth,
-            source_truncated: source.is_some(),
+            source_truncated: source.is_some() || security_source.is_some(),
         }
     }
 }
@@ -113,6 +130,29 @@ impl PrimaryGetRejection {
                     self.metadata.http_status,
                     Some(408 | 429 | 500 | 502 | 503 | 504)
                 )
+    }
+    /// Opaque connection availability signature, not a diagnosis of TCP, DNS
+    /// or TLS root cause. Only the MD M1 REST-resync caller opts into waiting.
+    /// Keep the shared GET retry policy unchanged.
+    pub fn opaque_connect_without_response(&self) -> bool {
+        let m = &self.metadata;
+        self.reason == PrimaryGetReason::UnknownTransport
+            && self.failure == PrimaryGetFailure::Unavailable
+            && m.http_status.is_none()
+            && m.declared_body_bytes.is_none()
+            && m.observed_body_bytes == 0
+            && m.response_sha256.is_none()
+            && !m.transport_complete
+            && m.transport.as_ref().is_some_and(|t| {
+                t.is_connect
+                    && t.is_request
+                    && !t.is_timeout
+                    && !t.is_body
+                    && !t.is_decode
+                    && !t.tls_error
+                    && !t.source_truncated
+                    && matches!(t.io.as_slice(), [io] if io.kind == "Other" && io.raw_os_error.is_none())
+            })
     }
     pub fn http(code: u16, metadata: &PrimaryGetMetadata) -> Option<Self> {
         let mut metadata = metadata.clone();

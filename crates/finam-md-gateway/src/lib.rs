@@ -17,7 +17,7 @@ pub enum Error {
     InputFile,
     Clock,
     AuthUnavailable,
-    /// Positively classified external availability, never a data/security error.
+    /// External availability with no admissible response; never a data/security rejection.
     UpstreamUnavailable,
     AuthBinding,
     AuthLifetime,

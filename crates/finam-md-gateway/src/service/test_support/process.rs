@@ -165,6 +165,7 @@ async fn fixture_driver_process() {
         .unwrap(),
         account: "fixture-selected".into(),
         wire: Some(Arc::new(Wire {
+            opaque_rest: None,
             clock: Default::default(),
             http: reqwest::Client::builder()
                 .no_proxy()

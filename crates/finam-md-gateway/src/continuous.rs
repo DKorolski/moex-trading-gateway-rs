@@ -497,6 +497,20 @@ impl Runtime {
                     line.availability = Some(a.clone());
                 }
             }
+            Event::Backoff if d.timeframe_seconds.unwrap_or(60) == 60 => {
+                // TransportLost closes the old connection. During a scheduled
+                // external wait expose the wait, not CONNECTING; transitions
+                // themselves may be deduped across connection generations.
+                if let Some(a) = &line.availability {
+                    if a.reason == d.reason && a.reason.is_some_and(crate::availability::waiting) {
+                        line.phase = serde_json::to_value(a.state)
+                            .map_err(|_| Error::LogWrite)?
+                            .as_str()
+                            .ok_or(Error::LogWrite)?
+                            .to_owned();
+                    }
+                }
+            }
             Event::Start
             | Event::WsConnecting
             | Event::TransportLost

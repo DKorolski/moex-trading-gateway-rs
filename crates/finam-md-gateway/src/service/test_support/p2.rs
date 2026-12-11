@@ -429,6 +429,7 @@ fn endpoint(f: &Fixture, url: String) -> Arc<Upstream> {
         account: f.upstream.account.clone(),
         calendars: Default::default(),
         wire: Some(Arc::new(Wire {
+            opaque_rest: None,
             clock: wire.clock.clone(),
             http: wire.http.clone(),
             http_origin: wire.http_origin.clone(),

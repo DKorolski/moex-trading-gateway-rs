@@ -192,6 +192,8 @@ async fn safe_transport_diagnostics_distinguish_refused_tls_and_unknown_without_
     let tls = PrimaryGetRejection::transport(e, false, &Default::default());
     assert!(!tls.retryable());
     assert_eq!(tls.reason, PrimaryGetReason::UnknownTransport);
+    assert!(tls.metadata.transport.as_ref().unwrap().tls_error, "{:?}", tls.metadata);
+    assert!(!tls.opaque_connect_without_response());
     let e = client
         .get("not a url private-credential-sentinel")
         .send()
@@ -206,4 +208,46 @@ async fn safe_transport_diagnostics_distinguish_refused_tls_and_unknown_without_
         let t = r.metadata.transport.unwrap();
         assert!(t.io.len() <= 8 && t.source_depth <= 8);
     }
+}
+
+#[test]
+fn opaque_connect_policy_does_not_demote_security_or_response_failures() {
+    let mut m = PrimaryGetMetadata {
+        transport: Some(TransportDiagnostic {
+            is_timeout: false,
+            is_connect: true,
+            is_request: true,
+            is_body: false,
+            is_decode: false,
+            tls_error: false,
+            io: vec![IoDiagnostic { kind: "Other".into(), raw_os_error: None }],
+            source_depth: 2,
+            source_truncated: false,
+        }),
+        ..Default::default()
+    };
+    let check = |m: &PrimaryGetMetadata| {
+        PrimaryGetRejection::new(PrimaryGetFailure::Unavailable, PrimaryGetReason::UnknownTransport, m)
+            .opaque_connect_without_response()
+    };
+    assert!(check(&m));
+    for edit in [
+        |t: &mut TransportDiagnostic| t.tls_error = true,
+        |t: &mut TransportDiagnostic| t.is_connect = false,
+        |t: &mut TransportDiagnostic| t.is_request = false,
+        |t: &mut TransportDiagnostic| t.is_body = true,
+        |t: &mut TransportDiagnostic| t.is_decode = true,
+        |t: &mut TransportDiagnostic| t.source_truncated = true,
+        |t: &mut TransportDiagnostic| t.io[0].raw_os_error = Some(13),
+        |t: &mut TransportDiagnostic| t.io.clear(),
+    ] as [fn(&mut TransportDiagnostic); 8] {
+        let mut rejected = m.clone();
+        edit(rejected.transport.as_mut().unwrap());
+        assert!(!check(&rejected));
+    }
+    let mut rejected = m.clone();
+    rejected.http_status = Some(200);
+    assert!(!check(&rejected));
+    m.observed_body_bytes = 1;
+    assert!(!check(&m));
 }
