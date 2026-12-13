@@ -285,6 +285,14 @@ fn validate_get_request(
     expected_venue_symbol: &str,
     additional_shadow: bool,
 ) -> Result<Stage8bP1fO2GetRouteKindV1, Stage8bP1fO2GetErrorV1> {
+    // Not reachable until the verified RIH7 identity is additively registered.
+    // A raw venue string alone does not open the successor capability.
+    if additional_shadow
+        && expected_venue_symbol == "RIH7@RTSX"
+        && ShadowInstrument::from_venue(expected_venue_symbol).is_some_and(|i| i.symbol() == "RIH7")
+    {
+        return validate_rih7_market_get(method, encoded_path, query, expected_account_id);
+    }
     if method != "GET"
         || !canonical_identity(expected_account_id)
         || if additional_shadow {
@@ -337,6 +345,30 @@ fn validate_get_request(
         }
         _ => Err(Stage8bP1fO2GetErrorV1::GuardRejected),
     }
+}
+
+fn validate_rih7_market_get(
+    method: &str,
+    path: &str,
+    query: &[(String, String)],
+    account: &str,
+) -> Result<Stage8bP1fO2GetRouteKindV1, Stage8bP1fO2GetErrorV1> {
+    const VENUE: &str = "RIH7@RTSX";
+    if method != "GET" || !canonical_identity(account) {
+        return Err(Stage8bP1fO2GetErrorV1::GuardRejected);
+    }
+    if path == encoded_path_for(&["v1", "assets", VENUE])?
+        && query == [("account_id".into(), account.into())]
+    {
+        return Ok(Stage8bP1fO2GetRouteKindV1::AssetMetadata);
+    }
+    if path == encoded_path_for(&["v1", "assets", VENUE, "schedule"])? && query.is_empty() {
+        return Ok(Stage8bP1fO2GetRouteKindV1::AssetSchedule);
+    }
+    if path == encoded_path_for(&["v1", "instruments", VENUE, "bars"])? && valid_bars_query(query) {
+        return Ok(Stage8bP1fO2GetRouteKindV1::Bars);
+    }
+    Err(Stage8bP1fO2GetErrorV1::GuardRejected)
 }
 
 fn valid_bars_query(query: &[(String, String)]) -> bool {
@@ -393,6 +425,50 @@ fn lower_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rih7_market_scope_is_exact_and_unregistered_rollover_cannot_open_it() {
+        let account = "FIXTURE_ACCOUNT";
+        let v = "RIH7@RTSX";
+        let asset = encoded_path_for(&["v1", "assets", v]).unwrap();
+        let sched = encoded_path_for(&["v1", "assets", v, "schedule"]).unwrap();
+        let bars = encoded_path_for(&["v1", "instruments", v, "bars"]).unwrap();
+        let q = [("account_id".into(), account.into())];
+        let bar_query = [
+            ("timeframe".into(), "TIME_FRAME_M1".into()),
+            ("interval.start_time".into(), "2026-12-16T04:00:00Z".into()),
+            ("interval.end_time".into(), "2026-12-16T04:10:00Z".into()),
+        ];
+        assert!(validate_rih7_market_get("GET", &asset, &q, account).is_ok());
+        assert!(validate_rih7_market_get("GET", &sched, &[], account).is_ok());
+        assert!(validate_rih7_market_get("GET", &bars, &bar_query, account).is_ok());
+        for path in [
+            encoded_path_for(&["v1", "assets", v, "params"]).unwrap(),
+            encoded_path_for(&["v1", "accounts", account]).unwrap(),
+            encoded_path_for(&["v1", "accounts", account, "orders"]).unwrap(),
+            encoded_path_for(&["v1", "assets", "RIZ6@RTSX"]).unwrap(),
+            encoded_path_for(&["v1", "assets", "RIH7@MISX"]).unwrap(),
+        ] {
+            assert!(validate_rih7_market_get("GET", &path, &q, account).is_err());
+            assert!(validate_rih7_market_get("GET", &path, &[], account).is_err());
+        }
+        assert!(validate_rih7_market_get("POST", &asset, &q, account).is_err());
+        assert!(validate_rih7_market_get("GET", &asset, &q, "OTHER").is_err());
+        assert!(
+            validate_rih7_market_get("GET", &asset, &[q[0].clone(), q[0].clone()], account)
+                .is_err()
+        );
+        assert!(validate_rih7_market_get("GET", &sched, &q, account).is_err());
+        let wrong_frame = [
+            ("timeframe".into(), "TIME_FRAME_M10".into()),
+            bar_query[1].clone(),
+            bar_query[2].clone(),
+        ];
+        assert!(validate_rih7_market_get("GET", &bars, &wrong_frame, account).is_err());
+        assert!(validate_get_request("GET", &asset, &q, account, v, false).is_err());
+        assert!(ShadowInstrument::from_venue(v).is_none());
+        assert!(validate_get_request("GET", &asset, &q, account, v, true).is_err());
+    }
 
     #[test]
     fn additional_shadow_clients_are_exact_market_only_and_legacy_stays_closed() {

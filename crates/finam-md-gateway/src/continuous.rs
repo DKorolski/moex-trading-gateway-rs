@@ -4,7 +4,9 @@ mod disk;
 pub(crate) mod fence;
 mod maintenance;
 mod operations;
+mod start_readiness;
 mod startup;
+pub use start_readiness::{check_start_readiness, StartBranch, StartReadiness};
 pub use operations::{export_day, rewrite};
 #[cfg(test)]
 pub(crate) mod focused;

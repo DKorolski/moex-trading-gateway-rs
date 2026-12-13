@@ -125,6 +125,28 @@ impl Disk {
             fail_hold_rename_once: std::sync::atomic::AtomicBool::new(false),
         })
     }
+    /// Validate that no writer owns the existing state, without creating or
+    /// altering any local file. The actual START still takes its own lock.
+    pub(super) fn exclusive_reader(c: &Config) -> Result<Self> {
+        let d = Self::reader(c)?;
+        let m = d.root.symlink_metadata().map_err(|_| Error::InputFile)?;
+        if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o777 != 0o700 {
+            return Err(Error::InputFile);
+        }
+        if unsafe { libc::flock(d._lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(Error::LifecycleHold);
+        }
+        let held = d._lock.metadata().map_err(|_| Error::InputFile)?;
+        let named = d
+            .root
+            .join("writer.lock")
+            .symlink_metadata()
+            .map_err(|_| Error::InputFile)?;
+        if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
+            return Err(Error::InputFile);
+        }
+        Ok(d)
+    }
     fn path(&self, name: &str) -> Result<PathBuf> {
         if name.is_empty()
             || name.len() > 100
