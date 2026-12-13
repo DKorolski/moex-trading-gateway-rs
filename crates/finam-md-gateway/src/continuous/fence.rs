@@ -28,6 +28,16 @@ pub(super) struct State {
     epoch_key: String,
     epochs: std::collections::BTreeSet<String>,
 }
+/// Result of advancing the Redis epoch against the exact canonical witnesses.
+/// A prior match does not assert whether Redis executed an exact duplicate that
+/// left all canonical witnesses unchanged. It proves old work is now fenced.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Reconciled {
+    NoPending,
+    MatchedPrior,
+    MatchedPending,
+}
+
 pub(crate) struct Change {
     pub tail: (String, data::Token),
     pub frontier: Option<(String, String)>,
@@ -117,7 +127,7 @@ impl State {
         &mut self,
         r: &Runtime,
         conn: &mut redis::aio::ConnectionManager,
-    ) -> Result<()> {
+    ) -> Result<Reconciled> {
         let next = self.next_epoch(r)?;
         // Record the possible read-barrier effect BEFORE awaiting Redis. STOP or
         // lost response may cancel the future after SET but before Rust observes it.
@@ -146,21 +156,25 @@ impl State {
             r.after_read_barrier.entered.notify_one();
             r.after_read_barrier.release.notified().await;
         }
-        match result.first().map(String::as_str) {
-            Some("BEFORE") => {}
-            Some("AFTER") => self.known = self.pending.clone().ok_or(Error::LifecycleHold)?,
+        let reconciled = match result.first().map(String::as_str) {
+            Some("BEFORE") if self.pending.is_some() => Reconciled::MatchedPrior,
+            Some("BEFORE") => Reconciled::NoPending,
+            Some("AFTER") => {
+                self.known = self.pending.clone().ok_or(Error::LifecycleHold)?;
+                Reconciled::MatchedPending
+            }
             _ => {
                 r.broken_identity
                     .store(true, std::sync::atomic::Ordering::SeqCst);
                 return Err(Error::LifecycleHold);
             }
-        }
+        };
         self.known
             .strings
             .insert(self.epoch_key.clone(), Some(next));
         self.pending = None;
         self.epochs = std::collections::BTreeSet::from([self.epoch()?]);
-        Ok(())
+        Ok(reconciled)
     }
     pub(super) fn epoch(&self) -> Result<String> {
         self.known
@@ -180,10 +194,13 @@ fn id(s: &str) -> Result<(u64, u64)> {
 }
 impl Runtime {
     pub(crate) async fn validate_live(&self) -> Result<()> {
+        self.reconcile_pending().await.map(|_| ())
+    }
+    pub(crate) async fn reconcile_pending(&self) -> Result<Reconciled> {
         let mut state = self.write_state.lock().await;
         self.validate_locked(&mut state).await
     }
-    async fn validate_locked(&self, state: &mut State) -> Result<()> {
+    async fn validate_locked(&self, state: &mut State) -> Result<Reconciled> {
         if self
             .broken_identity
             .load(std::sync::atomic::Ordering::SeqCst)

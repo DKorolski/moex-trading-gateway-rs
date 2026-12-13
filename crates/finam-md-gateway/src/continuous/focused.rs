@@ -534,6 +534,147 @@ async fn r1_committed_guarded_append_without_caller_readback_resolves_exactly_on
 
 #[tokio::test]
 #[ignore = "requires disposable local Redis"]
+async fn auth1_reconciliation_reports_prior_or_pending_and_rejects_stale_command() {
+    for committed in [false, true] {
+        let (_root, c) = fixture().await;
+        let record = row(ShadowInstrument::Imoexf, now() - 120000);
+        let r = Runtime::open(&c, instance_token(&c).unwrap())
+            .await
+            .unwrap();
+        let writer = Publisher::connect(&c.redis_url, &c.prefix(), ShadowInstrument::Imoexf)
+            .await
+            .unwrap()
+            .with_runtime(Some(r.clone()));
+        assert_eq!(
+            r.reconcile_pending().await.unwrap(),
+            fence::Reconciled::NoPending
+        );
+        let mut conn = data::connection(&c).await.unwrap();
+        r.before_write.active.store(true, Ordering::SeqCst);
+        if committed {
+            r.after_write.active.store(true, Ordering::SeqCst);
+        }
+        let proposed = record.clone();
+        let task = tokio::spawn(async move { writer.publish(&proposed).await });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            r.before_write.entered.notified(),
+        )
+        .await
+        .unwrap();
+        let (code, keys, args) = r.before_write.wire.lock().unwrap().clone().unwrap();
+        if committed {
+            r.before_write.release.notify_one();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                r.after_write.entered.notified(),
+            )
+            .await
+            .unwrap();
+        }
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            r.reconcile_pending().await.unwrap(),
+            if committed {
+                fence::Reconciled::MatchedPending
+            } else {
+                fence::Reconciled::MatchedPrior
+            }
+        );
+        let script = redis::Script::new(&code);
+        let mut q = script.prepare_invoke();
+        for key in keys {
+            q.key(key);
+        }
+        for arg in args {
+            q.arg(arg);
+        }
+        let delayed: Vec<String> = q.invoke_async(&mut conn).await.unwrap();
+        assert_eq!(delayed, ["LIFECYCLE_HOLD"]);
+        assert_eq!(
+            counts(&c).await.values().sum::<usize>(),
+            usize::from(committed)
+        );
+        assert_eq!(
+            r.reconcile_pending().await.unwrap(),
+            fence::Reconciled::NoPending
+        );
+        r.finish(true, false).await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable local Redis"]
+async fn auth1_reconciliation_duplicate_ack_loss_seals_epoch_without_claiming_unapplied() {
+    let (_root, c) = fixture().await;
+    let r = Runtime::open(&c, instance_token(&c).unwrap())
+        .await
+        .unwrap();
+    let record = row(ShadowInstrument::Imoexf, now() - 120000);
+    let writer = Publisher::connect(&c.redis_url, &c.prefix(), ShadowInstrument::Imoexf)
+        .await
+        .unwrap()
+        .with_runtime(Some(r.clone()));
+    assert_eq!(
+        writer.publish(&record).await.unwrap(),
+        crate::publication::Published::Appended
+    );
+    r.before_write.active.store(true, Ordering::SeqCst);
+    r.after_write.active.store(true, Ordering::SeqCst);
+    let task = tokio::spawn(async move { writer.publish(&record).await });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        r.before_write.entered.notified(),
+    )
+    .await
+    .unwrap();
+    let (code, keys, args) = r.before_write.wire.lock().unwrap().clone().unwrap();
+    let mut conn = data::connection(&c).await.unwrap();
+    let epoch_key = format!("{}:write-epoch", c.prefix());
+    let sent_under = data::get(&mut conn, &epoch_key).await.unwrap();
+    let points = hash(&data::capture_points(&c).await.unwrap()).unwrap();
+    r.before_write.release.notify_one();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        r.after_write.entered.notified(),
+    )
+    .await
+    .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    let committed_epoch = data::get(&mut conn, &epoch_key).await.unwrap();
+    assert_ne!(committed_epoch, sent_under);
+    assert_eq!(
+        hash(&data::capture_points(&c).await.unwrap()).unwrap(),
+        points
+    );
+    assert_eq!(
+        r.reconcile_pending().await.unwrap(),
+        fence::Reconciled::MatchedPrior
+    );
+    let sealed_epoch = data::get(&mut conn, &epoch_key).await.unwrap();
+    assert_ne!(sealed_epoch, committed_epoch);
+    let script = redis::Script::new(&code);
+    let mut q = script.prepare_invoke();
+    for key in keys {
+        q.key(key);
+    }
+    for arg in args {
+        q.arg(arg);
+    }
+    let delayed: Vec<String> = q.invoke_async(&mut conn).await.unwrap();
+    assert_eq!(delayed, ["LIFECYCLE_HOLD"]);
+    assert_eq!(
+        data::get(&mut conn, &epoch_key).await.unwrap(),
+        sealed_epoch
+    );
+    assert_eq!(counts(&c).await.values().sum::<usize>(), 1);
+    r.finish(true, false).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable local Redis"]
 async fn r1_cancelled_read_barrier_after_redis_set_is_resolved_without_false_integrity_hold() {
     let (_root, c) = fixture().await;
     let day = crate::m10::calendar::day_start(now()).unwrap() - 86400000;

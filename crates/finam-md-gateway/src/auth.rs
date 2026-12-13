@@ -67,6 +67,41 @@ pub fn classify(e: FinamError) -> Error {
         _ => Error::AuthBinding,
     }
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AuthStage {
+    Issuance,
+    TokenDetails,
+}
+
+impl AuthStage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Issuance => "ISSUANCE",
+            Self::TokenDetails => "TOKEN_DETAILS",
+        }
+    }
+}
+
+/// Keep the provider provenance through the single-flight attempt. It deliberately
+/// carries no provider body, secret or token and does not change policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AttemptFailure {
+    Provider {
+        stage: AuthStage,
+        status: Option<u16>,
+        disposition: Error,
+    },
+    Local(Error),
+}
+
+impl AttemptFailure {
+    fn disposition(self) -> Error {
+        match self {
+            Self::Provider { disposition, .. } | Self::Local(disposition) => disposition,
+        }
+    }
+}
+
 impl Auth {
     pub fn new(secret: SecretToken, account: String) -> Result<Arc<Self>> {
         Self::with_clock(secret, account, crate::availability::Clock::default())
@@ -102,22 +137,22 @@ impl Auth {
         self.validated_generation.load(Ordering::SeqCst)
     }
     pub async fn grant(&self) -> Result<Grant> {
-        self.get_with(|| async {
+        self.get_with_attempt(|| async {
             let r = self
                 .client
                 .auth(&self.secret)
                 .await
-                .map_err(|e| self.reject(e, "ISSUANCE"))?;
+                .map_err(|e| self.reject(e, AuthStage::Issuance))?;
             let d = self
                 .client
                 .token_details_typed(&r.token)
                 .await
-                .map_err(|e| self.reject(e, "TOKEN_DETAILS"))?;
+                .map_err(|e| self.reject(e, AuthStage::TokenDetails))?;
             Ok((r.token, d))
         })
         .await
     }
-    fn reject(&self, error: FinamError, stage: &'static str) -> Error {
+    fn reject(&self, error: FinamError, stage: AuthStage) -> AttemptFailure {
         use std::io::Write;
         let transport = if let FinamError::Http(ref error) = error {
             Some(broker_finam::PrimaryGetRejection::transport_diagnostic(
@@ -143,20 +178,35 @@ impl Auth {
             })
             .is_ok()
         {
-            let value = serde_json::json!({"schema":"finam.md.auth-diagnostic.v1","pid":std::process::id(),"at_ms":self.now(),"stage":stage,"shared_auth_generation":self.generation(),"reason":result,"http_status":status,"transport":transport});
+            let value = serde_json::json!({"schema":"finam.md.auth-diagnostic.v1","pid":std::process::id(),"at_ms":self.now(),"stage":stage.label(),"shared_auth_generation":self.generation(),"reason":result,"http_status":status,"transport":transport});
             let _ = writeln!(std::io::stderr().lock(), "{value}");
         }
-        result
+        AttemptFailure::Provider {
+            stage,
+            status,
+            disposition: result,
+        }
     }
     /// Established DATA may not outlive the last verified provider expiry if
     /// renewal is unavailable. Atomic read never blocks publication on HTTP.
     pub(crate) fn authorization_alive(&self, now_ms: i64) -> bool {
         now_ms < self.validated_until.load(Ordering::SeqCst)
     }
+    #[cfg(test)]
     pub(crate) async fn get_with<F, Fut>(&self, issue: F) -> Result<Grant>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<(AccessToken, TokenDetailsResponse)>>,
+    {
+        self.get_with_attempt(|| async { issue().await.map_err(AttemptFailure::Local) })
+            .await
+    }
+    async fn get_with_attempt<F, Fut>(&self, issue: F) -> Result<Grant>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<
+            Output = std::result::Result<(AccessToken, TokenDetailsResponse), AttemptFailure>,
+        >,
     {
         let mut s = tokio::time::timeout(Duration::from_secs(5), self.state.lock())
             .await
@@ -184,10 +234,13 @@ impl Auth {
         s.grant = None;
         let response = tokio::time::timeout(Duration::from_secs(5), issue())
             .await
-            .unwrap_or(Err(Error::AuthUnavailable));
+            .unwrap_or(Err(AttemptFailure::Local(Error::AuthUnavailable)));
         let (token, d) = match response {
             Ok(v) => v,
-            Err(e) => {
+            Err(failure) => {
+                // Recovery is not enabled. The typed failure survives to this
+                // decision, but all existing terminal/transient rules stand.
+                let e = failure.disposition();
                 s.held = !e.retryable();
                 if s.held {
                     self.validated_until.store(0, Ordering::SeqCst);
@@ -290,7 +343,14 @@ mod tests {
             } else {
                 Error::AuthBinding
             };
-            assert_eq!(a.reject(error, "TOKEN_DETAILS"), expected);
+            assert_eq!(
+                a.reject(error, AuthStage::TokenDetails),
+                AttemptFailure::Provider {
+                    stage: AuthStage::TokenDetails,
+                    status: Some(code),
+                    disposition: expected,
+                }
+            );
         }
         for _ in 0..50 {
             let _ = a.reject(
@@ -301,11 +361,51 @@ mod tests {
                     body_len: 0,
                     body_sha256: String::new(),
                 },
-                "ISSUANCE",
+                AuthStage::Issuance,
             );
         }
         assert_eq!(a.transient_diagnostics.load(Ordering::SeqCst), 16);
         assert_eq!(a.terminal_diagnostics.load(Ordering::SeqCst), 4);
+    }
+    #[tokio::test]
+    async fn default_path_keeps_both_401_stages_terminal_without_confirmation() {
+        for stage in [AuthStage::Issuance, AuthStage::TokenDetails] {
+            let a = Auth::new(SecretToken::new("fixture-only"), "selected".into()).unwrap();
+            a.get_with(|| async {
+                Ok((
+                    AccessToken::new("fixture-access"),
+                    details(Utc::now().timestamp_millis() + 900000),
+                ))
+            })
+            .await
+            .unwrap();
+            a.state.lock().await.grant.as_mut().unwrap().renew_at = Instant::now();
+            let denied = a.reject(
+                FinamError::Api {
+                    status: 401,
+                    body_kind: None,
+                    body_keys: vec![],
+                    body_len: 0,
+                    body_sha256: String::new(),
+                },
+                stage,
+            );
+            assert_eq!(
+                denied,
+                AttemptFailure::Provider {
+                    stage,
+                    status: Some(401),
+                    disposition: Error::AuthBinding,
+                }
+            );
+            let first = a.get_with_attempt(|| async { Err(denied) }).await;
+            assert_eq!(first.err(), Some(Error::AuthBinding));
+            let second = a
+                .get_with_attempt(|| async { panic!("no second dispatch under Disabled policy") })
+                .await;
+            assert_eq!(second.err(), Some(Error::AuthBinding));
+            assert!(!a.authorization_alive(a.now()));
+        }
     }
     #[tokio::test]
     async fn unavailable_refresh_never_extends_verified_session_expiry() {
