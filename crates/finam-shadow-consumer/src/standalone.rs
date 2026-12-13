@@ -5,6 +5,7 @@ use broker_finam::ShadowInstrument;
 use chrono::{NaiveDate, NaiveTime, TimeZone, Utc};
 use finam_shadow_models::{reference::Input, usdrubf, BarEvent, DataOrigin};
 pub mod usd_runtime;
+pub mod rih7;
 
 pub struct UsdrubfDay {
     binding: Binding,

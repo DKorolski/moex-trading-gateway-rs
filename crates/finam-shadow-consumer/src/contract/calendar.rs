@@ -182,6 +182,13 @@ impl Calendar {
             _ => "unknown",
         }
     }
+    pub(crate) fn covers_regular_m10(&self, start: i64) -> bool {
+        start.checked_add(600000).is_some_and(|end| {
+            self.windows
+                .iter()
+                .any(|&(a, b, kind)| kind == 1 && a <= start && end <= b)
+        })
+    }
     pub fn plan(&self, day: i64) -> Result<Option<Plan>> {
         Ok(self.days.get(&day).map(|labels| Plan {
             schema: "finam.md.session-plan.v1".into(),

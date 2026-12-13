@@ -315,6 +315,9 @@ impl VerifiedDay {
     pub(crate) fn labels(&self) -> &[i64] {
         &self.plan.labels
     }
+    pub(crate) fn retained_calendar(&self) -> Result<crate::contract::calendar::Calendar> {
+        checked(self.plan.admitted_calendar())
+    }
     pub fn role(&self, index: usize, profile: Profile) -> Result<Role> {
         let slot = self.slots.get(index).context("missing canonical slot")?;
         let label = local(slot.open_ms)?;
