@@ -225,7 +225,7 @@ impl Auth {
         Ok(g)
     }
 }
-fn validate(
+pub(crate) fn validate(
     token: AccessToken,
     d: &TokenDetailsResponse,
     account: &str,

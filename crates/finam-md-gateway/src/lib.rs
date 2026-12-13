@@ -8,6 +8,8 @@ pub mod m10;
 pub mod protocol;
 pub mod publication;
 mod recovery;
+#[cfg(feature = "rih7-identity-capture")]
+pub mod rih7_identity_capture;
 pub mod service;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

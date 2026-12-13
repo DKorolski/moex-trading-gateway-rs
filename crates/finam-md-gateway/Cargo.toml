@@ -5,6 +5,14 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+rih7-identity-capture = ["dep:reqwest"]
+
+[[bin]]
+name = "rih7-identity-capture"
+path = "src/bin/rih7_identity_capture.rs"
+required-features = ["rih7-identity-capture"]
+
 [dependencies]
 broker-core = { path = "../broker-core" }
 broker-finam = { path = "../broker-finam" }
@@ -18,6 +26,7 @@ sha2.workspace = true
 tokio = { workspace = true, features = ["sync", "net", "io-util"] }
 tokio-tungstenite.workspace = true
 libc.workspace = true
+reqwest = { workspace = true, optional = true }
 
 [dev-dependencies]
 reqwest.workspace = true
