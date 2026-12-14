@@ -206,6 +206,64 @@ async fn a1_recovery_reconciles_real_pending_commit_and_seals_delayed_old_reques
 }
 
 #[tokio::test]
+#[ignore = "requires disposable local Redis; flushes its script cache"]
+async fn a1_noscript_load_does_not_resubmit_after_quarantine() {
+    use crate::auth::tests::*;
+    let (_root, c, r, a) = a1_fixture().await;
+    let i = ShadowInstrument::Imoexf;
+    let verified = fixture_issue(&a, 900000).await.unwrap();
+    let reader = Publisher::connect(&c.redis_url, &c.prefix(), i)
+        .await
+        .unwrap();
+    let mut stale = reader.clone().with_runtime(Some(r.clone()));
+    stale.set_auth_permit(a.publication_permit(verified.generation).unwrap());
+    let mut conn = data::connection(&c).await.unwrap();
+    let _: () = redis::cmd("SCRIPT")
+        .arg("FLUSH")
+        .arg("SYNC")
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    r.after_write_script_load
+        .active
+        .store(true, Ordering::SeqCst);
+    let record = row(i, now() - 120000);
+    let task = {
+        let record = record.clone();
+        tokio::spawn(async move { stale.publish(&record).await })
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        r.after_write_script_load.entered.notified(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reader.checkpoint().await.unwrap(), None);
+    fixture_renew_now(&a).await;
+    assert_eq!(
+        fixture_opaque_failure(&a).await.err(),
+        Some(Error::AuthUnavailable)
+    );
+    r.after_write_script_load.release.notify_one();
+    assert_eq!(task.await.unwrap().err(), Some(Error::AuthUnavailable));
+    assert_eq!(reader.checkpoint().await.unwrap(), None);
+    assert_eq!(counts(&c).await.values().sum::<usize>(), 0);
+
+    fixture_allow_retry(&a).await;
+    let recovered = fixture_issue(&a, 1000000).await.unwrap();
+    let mut fresh = reader.with_runtime(Some(r.clone()));
+    fresh.set_auth_permit(a.publication_permit(recovered.generation).unwrap());
+    assert_eq!(
+        fresh.publish(&record).await.unwrap(),
+        crate::publication::Published::Appended
+    );
+    assert_eq!(fresh.checkpoint().await.unwrap(), Some(record));
+    assert_eq!(counts(&c).await.values().sum::<usize>(), 1);
+    assert!(!r.has_holds());
+    r.finish(true, false).await.unwrap();
+}
+
+#[tokio::test]
 #[ignore = "requires disposable local Redis"]
 async fn a1_exhaustion_and_security_failures_are_terminal_globally() {
     use crate::auth::tests::*;

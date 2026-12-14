@@ -247,6 +247,130 @@ async fn n01_full_night_over_600_auth_expiry_terminal_proof_and_reopen_no_ack() 
 }
 
 #[tokio::test]
+#[ignore = "requires disposable local Redis; synthetic ISSUANCE and real loopback resync/WS"]
+async fn a1_ready_requires_new_auth_resync_and_fresh_ws_after_quarantine() {
+    use crate::auth::tests::{fixture_opaque_failure, fixture_renew_now};
+    use crate::continuous::{
+        self,
+        tests::{config as continuous_config, policy, prepare_redis, Directory},
+        Runtime,
+    };
+    let (f, _, _, _) = setup("a1-ready").await;
+    jump(730).await; // Enter the controlled trading session.
+    let root = Directory::new();
+    let mut c = continuous_config(&root, std::env::var("FINAM_MD_TEST_REDIS_URL").unwrap());
+    c.continuous.as_mut().unwrap().auth_opaque_connect_recovery = true;
+    let c = Arc::new(c);
+    policy(&c, json!([]));
+    prepare_redis(&c).await;
+    continuous::initialize(&c).await.unwrap();
+    let r = Runtime::open(&c, continuous::instance_token(&c).unwrap())
+        .await
+        .unwrap();
+    f.upstream.auth.enable_recovery(r.clone()).unwrap();
+    let i = ShadowInstrument::Imoexf;
+    let j = Arc::new(Journal::continuous(c.run_id.clone(), i, r.clone()));
+    let reader = Publisher::connect(&c.redis_url, &c.prefix(), i)
+        .await
+        .unwrap();
+    let (stop, rx) = watch::channel(false);
+    let task = tokio::spawn(worker(
+        c.clone(),
+        f.upstream.clone(),
+        i,
+        j.clone(),
+        stop.clone(),
+        rx,
+    ));
+    until(&j, |v| {
+        v["connection_generation"] == 1 && v["event"] == "READY"
+    })
+    .await;
+    let g1 = f.upstream.auth_generation();
+    let known = reader.checkpoint().await.unwrap().unwrap();
+    let initial = j.fixture_lines().last().unwrap()["sequence"]
+        .as_u64()
+        .unwrap();
+    let after_initial = |v: &Value| v["sequence"].as_u64().unwrap() > initial;
+
+    f.state.night.suppress_data.store(true, Ordering::SeqCst);
+    f.state.night.auth_down.store(true, Ordering::SeqCst);
+    fixture_renew_now(&f.upstream.auth).await;
+    assert_eq!(
+        fixture_opaque_failure(&f.upstream.auth).await.err(),
+        Some(Error::AuthUnavailable)
+    );
+    until(&j, |v| {
+        after_initial(v)
+            && v["event"] == "AVAILABILITY_STATE"
+            && v["details"]["availability"]["state"] == "WAIT_AUTH_REFRESH"
+    })
+    .await;
+    assert!(r.snapshot().is_ok());
+    let status: Value = serde_json::from_slice(
+        &std::fs::read(c.continuous.as_ref().unwrap().state_dir.join("status.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        status["body"]["lines"]["imoexf:60"]["phase"],
+        "WAIT_AUTH_REFRESH"
+    );
+    assert_eq!(f.upstream.auth_generation(), g1);
+    assert!(!j
+        .fixture_lines()
+        .iter()
+        .any(|v| after_initial(v) && v["event"] == "READY"));
+    // Let the pre-outage final candle become available in REST. No new WS
+    // session or canonical write is needed to advance the fixture clock.
+    jump(121).await;
+    f.state.night.auth_down.store(false, Ordering::SeqCst);
+    until(&j, |v| {
+        v["connection_generation"].as_u64().unwrap() > 1 && v["event"] == "RESYNC_COMPLETED"
+    })
+    .await;
+    assert!(f.upstream.auth_generation() > g1);
+    assert!(!j
+        .fixture_lines()
+        .iter()
+        .any(|v| after_initial(v) && v["event"] == "READY"));
+
+    f.state.night.suppress_data.store(false, Ordering::SeqCst);
+    until(&j, |v| {
+        v["connection_generation"].as_u64().unwrap() > 1 && v["event"] == "READY"
+    })
+    .await;
+    let events = j.fixture_lines();
+    let ready = events
+        .iter()
+        .find(|v| after_initial(v) && v["event"] == "READY")
+        .unwrap();
+    let generation = &ready["connection_generation"];
+    let event = |name| {
+        events
+            .iter()
+            .find(|v| &v["connection_generation"] == generation && v["event"] == name)
+            .unwrap()["sequence"]
+            .as_u64()
+            .unwrap()
+    };
+    assert!(event("AUTH_READY") < event("RESYNC_COMPLETED"));
+    assert!(event("RESYNC_COMPLETED") < event("BARS_RECEIVED"));
+    assert!(event("BARS_RECEIVED") < event("READY"));
+    assert_eq!(ready["details"]["fresh_bar_observed"], true);
+    assert_eq!(
+        reader
+            .known_range(known.open_ms, known.close_ms)
+            .await
+            .unwrap(),
+        vec![known]
+    );
+    assert!(!r.has_holds());
+    stop.send(true).unwrap();
+    task.await.unwrap().unwrap();
+    r.finish(true, false).await.unwrap();
+}
+
+#[tokio::test]
 #[ignore = "requires owned local Redis7; synthetic loopback, not FINAM"]
 async fn n03_control_only_connections_never_mint_ready_or_gap_progress() {
     let (f, c, j, _) = setup("control").await;

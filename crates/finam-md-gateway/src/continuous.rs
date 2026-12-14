@@ -112,6 +112,8 @@ pub(crate) struct Runtime {
     #[cfg(test)]
     pub(crate) before_write: fence::TestBarrier,
     #[cfg(test)]
+    pub(crate) after_write_script_load: fence::TestBarrier,
+    #[cfg(test)]
     pub(crate) after_write: fence::TestBarrier,
     #[cfg(test)]
     pub(crate) after_read_barrier: fence::TestBarrier,
@@ -355,6 +357,8 @@ impl Runtime {
             write_state: tokio::sync::Mutex::new(write_state),
             #[cfg(test)]
             before_write: fence::TestBarrier::default(),
+            #[cfg(test)]
+            after_write_script_load: fence::TestBarrier::default(),
             #[cfg(test)]
             after_write: fence::TestBarrier::default(),
             #[cfg(test)]

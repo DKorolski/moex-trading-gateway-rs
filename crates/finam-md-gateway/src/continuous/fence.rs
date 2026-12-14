@@ -291,9 +291,10 @@ return result
 "#
         );
         let script = redis::Script::new(&code);
-        let mut q = script.prepare_invoke();
+        let mut q = redis::cmd("EVALSHA");
+        q.arg(script.get_hash()).arg(keys.len());
         for k in keys {
-            q.key(k);
+            q.arg(k);
         }
         for a in args {
             q.arg(a);
@@ -312,14 +313,45 @@ return result
             self.before_write.entered.notify_one();
             self.before_write.release.notified().await;
         }
-        // Final admission under the same lock used by quarantine reconciliation.
-        // If a prior authorized submission is already in flight, reconciliation
-        // seals its Redis epoch and decides only by exact prior/pending witnesses.
-        check_auth()?;
-        let reply: Vec<String> = tokio::time::timeout(Duration::from_secs(3), q.invoke_async(conn))
-            .await
-            .map_err(|_| Error::RedisUnavailable)?
-            .map_err(|_| Error::RedisUnavailable)?;
+        // Do not use ScriptInvocation::invoke_async for a mutating command:
+        // on NOSCRIPT it would load and resubmit without renewed admission.
+        // No other error (including timeout/reply loss) permits resubmission.
+        let reply: Vec<String> = tokio::time::timeout(Duration::from_secs(3), async {
+            check_auth()?;
+            match q.query_async(conn).await {
+                Ok(reply) => Ok(reply),
+                Err(e) if e.kind() == redis::ErrorKind::NoScriptError => {
+                    // NOSCRIPT proves the first submission did not execute.
+                    check_auth()?;
+                    let loaded: String = redis::cmd("SCRIPT")
+                        .arg("LOAD")
+                        .arg(&code)
+                        .query_async(conn)
+                        .await
+                        .map_err(|_| Error::RedisUnavailable)?;
+                    if loaded != script.get_hash() {
+                        return Err(Error::LifecycleHold);
+                    }
+                    #[cfg(test)]
+                    if self
+                        .after_write_script_load
+                        .active
+                        .swap(false, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        self.after_write_script_load.entered.notify_one();
+                        self.after_write_script_load.release.notified().await;
+                    }
+                    // New submission under the same write lock and deadline.
+                    check_auth()?;
+                    q.query_async(conn)
+                        .await
+                        .map_err(|_| Error::RedisUnavailable)
+                }
+                Err(_) => Err(Error::RedisUnavailable),
+            }
+        })
+        .await
+        .map_err(|_| Error::RedisUnavailable)??;
         #[cfg(test)]
         if self
             .after_write
