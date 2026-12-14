@@ -69,6 +69,7 @@ async fn stale_or_mixed_ws_proof_uses_real_rest_preparation() {
             first.finalized_at_ms - 1
         };
         let proof = Coverage {
+            auth_generation: 0,
             generation: 1,
             from_ms: p.labels[0],
             through_ms: p.labels[0] + 600000,

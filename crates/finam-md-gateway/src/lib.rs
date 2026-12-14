@@ -21,6 +21,8 @@ pub enum Error {
     UpstreamUnavailable,
     AuthBinding,
     AuthLifetime,
+    /// A shared auth quarantine reached its absolute budget without revalidation.
+    AuthRecoveryExhausted,
     Connect,
     Read,
     Send,

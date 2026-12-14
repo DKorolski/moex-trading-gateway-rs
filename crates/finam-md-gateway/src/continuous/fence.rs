@@ -217,9 +217,24 @@ impl Runtime {
         keys: &[String],
         args: &[String],
         change: Change,
+        permit: Option<&crate::auth::PublicationPermit>,
     ) -> Result<Vec<String>> {
+        let check_auth = || match permit {
+            Some(p) => p.check_for(self),
+            None if self
+                .config
+                .continuous
+                .as_ref()
+                .is_some_and(|c| c.auth_opaque_connect_recovery) =>
+            {
+                Err(Error::LifecycleHold)
+            }
+            None => Ok(()),
+        };
+        check_auth()?;
         let mut state = self.write_state.lock().await;
         self.validate_locked(&mut state).await?;
+        check_auth()?;
         // Serializes effective policy acceptance with all commit admissions.
         // A file replacement is a proposal until this gate/monitor accepts it.
         let policy = self.accept_live_policy()?;
@@ -297,6 +312,10 @@ return result
             self.before_write.entered.notify_one();
             self.before_write.release.notified().await;
         }
+        // Final admission under the same lock used by quarantine reconciliation.
+        // If a prior authorized submission is already in flight, reconciliation
+        // seals its Redis epoch and decides only by exact prior/pending witnesses.
+        check_auth()?;
         let reply: Vec<String> = tokio::time::timeout(Duration::from_secs(3), q.invoke_async(conn))
             .await
             .map_err(|_| Error::RedisUnavailable)?

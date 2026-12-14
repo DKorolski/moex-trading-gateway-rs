@@ -113,10 +113,17 @@ pub(crate) async fn run_recovering(
                     .with_runtime(j.runtime().cloned());
                 store_cache = Some(Store::new(source, &c.prefix(), i));
             }
-            let store = store_cache.as_ref().ok_or(Error::RedisUnavailable)?;
+            let store = store_cache.as_mut().ok_or(Error::RedisUnavailable)?;
+            if upstream.auth_recovery_enabled() {
+                let grant = upstream.grant().await?;
+                store
+                    .source
+                    .set_auth_permit(upstream.publication_permit(grant.generation)?);
+            }
             calendar = Some(upstream.calendar(i, &j, 600).await?);
             let cal = calendar.as_ref().ok_or(Error::Calendar)?;
             let now = upstream.now();
+            store.source.check_auth_permit()?;
             cal.fresh(now)?;
             if let Some(r) = j.runtime() {
                 r.schedule(i, cal.phase(now))?;
@@ -368,7 +375,10 @@ async fn prepare_candidate_recovering(
 ) -> Result<(Slot, crate::publication::Inventory, usize)> {
     let initial = store.source.inventory(label, label + 600000).await?;
     pending.observe(plan, label, &initial)?;
-    let proof = coverage.borrow().clone();
+    let proof = coverage
+        .borrow()
+        .clone()
+        .filter(|p| upstream.check_auth_generation(p.auth_generation).is_ok());
     let terminal = Some(&label) == plan.labels.last();
     let candidate = if !terminal
         && proof
@@ -380,7 +390,10 @@ async fn prepare_candidate_recovering(
             plan,
             label,
             initial.rows.clone(),
-            Proof::Ws(proof.ok_or(Error::Range)?),
+            Proof::Ws(Coverage {
+                auth_generation: 0,
+                ..proof.ok_or(Error::Range)?
+            }),
             upstream.now(),
         )?
     } else {
@@ -392,6 +405,7 @@ async fn prepare_candidate_recovering(
         let raw = upstream
             .history_observed(plan.instrument, &grant.token, &request, journal)
             .await?;
+        upstream.check_auth_generation(grant.generation)?;
         recovery.usable()?;
         let metadata = crate::service::upstream_diagnostics::history_metadata(&raw);
         Slot::rest(plan, label, raw, upstream.now()).map_err(|e| {
@@ -414,7 +428,8 @@ async fn prepare_candidate_recovering(
     let divergence = if initial.tokens != current.tokens {
         Some(crate::journal::CandidateStage::InventoryReread)
     } else if matches!(&candidate.proof, Proof::Ws(old) if !coverage.borrow().as_ref().is_some_and(|now|
-        now.generation == old.generation && now.supports(label, &current.rows, upstream.now())))
+        now.generation == old.generation && upstream.check_auth_generation(now.auth_generation).is_ok()
+            && now.supports(label, &current.rows, upstream.now())))
     {
         Some(crate::journal::CandidateStage::CoverageReread)
     } else {

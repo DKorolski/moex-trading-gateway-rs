@@ -123,6 +123,25 @@ fn sparse_m10_preserves_nominal_boundaries_and_decimal_math() {
     s.validate(&p).unwrap();
 }
 #[test]
+fn auth_generation_does_not_change_the_canonical_ws_proof() {
+    let coverage = Coverage {
+        generation: 1,
+        from_ms: 60_000,
+        through_ms: 660_000,
+        observed_at_ms: 661_001,
+        auth_generation: 19,
+    };
+    let wire = serde_json::to_string(&coverage).unwrap();
+    assert_eq!(
+        wire,
+        r#"{"generation":1,"from_ms":60000,"through_ms":660000,"observed_at_ms":661001}"#
+    );
+    let restored: Coverage = serde_json::from_str(&wire).unwrap();
+    assert_eq!(restored.auth_generation, 0);
+    assert!(restored.covers(60_000));
+}
+
+#[test]
 fn empty_range_is_a_rest_accounting_slot_never_a_bar() {
     let p = plan();
     let s = slot(&p, 1, &[]);
@@ -133,6 +152,7 @@ fn empty_range_is_a_rest_accounting_slot_never_a_bar() {
         p.labels[1],
         vec![],
         Proof::Ws(Coverage {
+            auth_generation: 0,
             generation: 1,
             from_ms: p.labels[0],
             through_ms: p.close_ms(),
@@ -174,6 +194,7 @@ fn ws_proof_needs_full_generation_coverage_and_terminal_uses_rest() {
         row.connection_generation = 7;
     }
     let coverage = Coverage {
+        auth_generation: 0,
         generation: 7,
         from_ms: p.labels[0],
         through_ms: p.close_ms(),
@@ -549,6 +570,7 @@ fn each_m1_requires_positive_calendar_intersection_for_rest_ws_and_eod() {
         r.connection_generation = 9;
     }
     let coverage = Coverage {
+        auth_generation: 0,
         generation: 9,
         from_ms: p.labels[0],
         through_ms: p.close_ms(),

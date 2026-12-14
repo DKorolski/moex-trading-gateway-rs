@@ -1,7 +1,8 @@
 //! Existing fixed-origin FINAM HTTP client + actual provider expiry. No model state.
 use crate::{Error, Result};
 use broker_finam::{
-    AccessToken, FinamError, FinamErrorKind, FinamRestClient, SecretToken, TokenDetailsResponse,
+    AccessToken, FinamError, FinamErrorKind, FinamRestClient, PrimaryGetRejection, SecretToken,
+    TokenDetailsResponse,
 };
 use chrono::DateTime;
 #[cfg(test)]
@@ -9,7 +10,7 @@ use chrono::Utc;
 use std::{
     sync::{
         atomic::{AtomicI64, AtomicU64, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::Duration,
 };
@@ -28,7 +29,19 @@ struct State {
     last_wall: i64,
     generation: u64,
     last_expiry: Option<i64>,
+    outage: Option<AuthOutage>,
+    terminal: Option<Error>,
 }
+const AUTH_RECOVERY_BUDGET: Duration = Duration::from_secs(600);
+const AUTH_RETRY_SPACING: Duration = Duration::from_secs(5);
+const AUTH_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
+const QUARANTINED: u64 = u64::MAX;
+
+struct AuthOutage {
+    deadline: Instant,
+    retry_at: Instant,
+}
+
 pub struct Auth {
     pub client: FinamRestClient,
     secret: SecretToken,
@@ -39,16 +52,55 @@ pub struct Auth {
     clock: crate::availability::Clock,
     transient_diagnostics: AtomicU64,
     terminal_diagnostics: AtomicU64,
+    recovery: OnceLock<Arc<crate::continuous::Runtime>>,
+    // First generation admitted after successful recovery. Routine refresh
+    // does not invalidate already authenticated WS subscriptions.
+    first_admitted_generation: AtomicU64,
 }
-pub fn classify(e: FinamError) -> Error {
-    if let FinamError::Http(error) = e {
-        let r = broker_finam::PrimaryGetRejection::transport(error, false, &Default::default());
-        return if r.retryable() {
-            Error::AuthUnavailable
-        } else {
-            Error::AuthBinding
-        };
+
+#[derive(Clone)]
+pub(crate) struct PublicationPermit {
+    auth: Arc<Auth>,
+    generation: u64,
+}
+
+impl PublicationPermit {
+    pub(crate) fn check(&self) -> Result<()> {
+        self.auth.check_generation(self.generation)
     }
+    pub(crate) fn check_for(&self, runtime: &crate::continuous::Runtime) -> Result<()> {
+        if !self
+            .auth
+            .recovery
+            .get()
+            .is_some_and(|r| std::ptr::eq(r.as_ref(), runtime))
+        {
+            return Err(Error::LifecycleHold);
+        }
+        self.check()
+    }
+}
+
+pub fn classify(e: FinamError) -> Error {
+    match e {
+        FinamError::Http(error) => transport_disposition(&PrimaryGetRejection::transport(
+            error,
+            false,
+            &Default::default(),
+        )),
+        other => classify_non_transport(&other),
+    }
+}
+
+fn transport_disposition(rejection: &PrimaryGetRejection) -> Error {
+    if rejection.retryable() {
+        Error::AuthUnavailable
+    } else {
+        Error::AuthBinding
+    }
+}
+
+fn classify_non_transport(e: &FinamError) -> Error {
     match e.kind() {
         FinamErrorKind::TransportTimeout
         | FinamErrorKind::ApiTimeout
@@ -82,6 +134,28 @@ impl AuthStage {
     }
 }
 
+/// A separate class from HTTP denial; only the opt-in policy can recover it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum AvailabilityCandidate {
+    IssuanceOpaqueConnectNoResponse,
+}
+
+fn issuance_availability_candidate(
+    stage: AuthStage,
+    http_status: Option<u16>,
+    rejection: Option<&PrimaryGetRejection>,
+) -> Option<AvailabilityCandidate> {
+    if stage != AuthStage::Issuance || http_status.is_some() {
+        return None;
+    }
+    let rejection = rejection?;
+    // Keep the exact observed shape until broader cases are qualified.
+    (rejection.opaque_connect_without_response()
+        && rejection.metadata.transport.as_ref()?.source_depth == 2)
+        .then_some(AvailabilityCandidate::IssuanceOpaqueConnectNoResponse)
+}
+
 /// Keep the provider provenance through the single-flight attempt. It deliberately
 /// carries no provider body, secret or token and does not change policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -90,6 +164,7 @@ enum AttemptFailure {
         stage: AuthStage,
         status: Option<u16>,
         disposition: Error,
+        availability_candidate: Option<AvailabilityCandidate>,
     },
     Local(Error),
 }
@@ -122,12 +197,47 @@ impl Auth {
                 last_wall: now,
                 generation: 0,
                 last_expiry: None,
+                outage: None,
+                terminal: None,
             }),
             validated_until: AtomicI64::new(0),
             validated_generation: AtomicU64::new(0),
             clock,
             transient_diagnostics: AtomicU64::new(0),
             terminal_diagnostics: AtomicU64::new(0),
+            recovery: OnceLock::new(),
+            first_admitted_generation: AtomicU64::new(QUARANTINED),
+        }))
+    }
+    pub(crate) fn enable_recovery(&self, runtime: Arc<crate::continuous::Runtime>) -> Result<()> {
+        self.recovery.set(runtime).map_err(|_| Error::Config)
+    }
+    pub(crate) fn recovery_enabled(&self) -> bool {
+        self.recovery.get().is_some()
+    }
+    pub(crate) fn check_generation(&self, generation: u64) -> Result<()> {
+        if !self.recovery_enabled() {
+            return Ok(());
+        }
+        let floor = self.first_admitted_generation.load(Ordering::SeqCst);
+        if generation == QUARANTINED
+            || generation < floor
+            || generation > self.generation()
+            || !self.authorization_alive(self.now())
+            || floor != self.first_admitted_generation.load(Ordering::SeqCst)
+        {
+            return Err(Error::AuthUnavailable);
+        }
+        Ok(())
+    }
+    pub(crate) fn publication_permit(
+        self: &Arc<Self>,
+        generation: u64,
+    ) -> Result<Option<PublicationPermit>> {
+        self.check_generation(generation)?;
+        Ok(self.recovery_enabled().then(|| PublicationPermit {
+            auth: self.clone(),
+            generation,
         }))
     }
     pub(crate) fn now(&self) -> i64 {
@@ -154,19 +264,23 @@ impl Auth {
     }
     fn reject(&self, error: FinamError, stage: AuthStage) -> AttemptFailure {
         use std::io::Write;
-        let transport = if let FinamError::Http(ref error) = error {
-            Some(broker_finam::PrimaryGetRejection::transport_diagnostic(
-                error,
-            ))
-        } else {
-            None
+        let (transport, status, result) = match error {
+            FinamError::Http(error) => {
+                let status = error.status().map(|status| status.as_u16());
+                let r = PrimaryGetRejection::transport(error, false, &Default::default());
+                let disposition = transport_disposition(&r);
+                (Some(r), status, disposition)
+            }
+            other => {
+                let status = match &other {
+                    FinamError::Api { status, .. } => Some(*status),
+                    _ => None,
+                };
+                (None, status, classify_non_transport(&other))
+            }
         };
-        let status = if let FinamError::Api { status, .. } = &error {
-            Some(*status)
-        } else {
-            None
-        };
-        let result = classify(error);
+        let availability_candidate =
+            issuance_availability_candidate(stage, status, transport.as_ref());
         let budget = if result == Error::AuthUnavailable {
             &self.transient_diagnostics
         } else {
@@ -178,19 +292,44 @@ impl Auth {
             })
             .is_ok()
         {
-            let value = serde_json::json!({"schema":"finam.md.auth-diagnostic.v1","pid":std::process::id(),"at_ms":self.now(),"stage":stage.label(),"shared_auth_generation":self.generation(),"reason":result,"http_status":status,"transport":transport});
+            let mut value = serde_json::json!({"schema":"finam.md.auth-diagnostic.v1","pid":std::process::id(),"at_ms":self.now(),"stage":stage.label(),"shared_auth_generation":self.generation(),"reason":result,"http_status":status,
+                "transport":transport.as_ref().and_then(|r| r.metadata.transport.as_ref())});
+            if let Some(candidate) = availability_candidate {
+                value["availability_candidate"] = serde_json::json!(candidate);
+                value["recovery_policy"] = serde_json::json!(if self.recovery_enabled() {
+                    "OPAQUE_ISSUANCE_OPT_IN"
+                } else {
+                    "DISABLED"
+                });
+            }
             let _ = writeln!(std::io::stderr().lock(), "{value}");
         }
         AttemptFailure::Provider {
             stage,
             status,
             disposition: result,
+            availability_candidate,
         }
     }
     /// Established DATA may not outlive the last verified provider expiry if
     /// renewal is unavailable. Atomic read never blocks publication on HTTP.
     pub(crate) fn authorization_alive(&self, now_ms: i64) -> bool {
         now_ms < self.validated_until.load(Ordering::SeqCst)
+    }
+    fn quarantine(&self) {
+        self.first_admitted_generation
+            .store(QUARANTINED, Ordering::SeqCst);
+        self.validated_until.store(0, Ordering::SeqCst);
+    }
+    fn terminal(&self, state: &mut State, error: Error) -> Error {
+        self.quarantine();
+        state.grant = None;
+        state.outage = None;
+        state.held = true;
+        // All opted-in workers must preserve the same terminal witness.
+        // Keep the accepted subsequent-call mapping when the policy is disabled.
+        state.terminal = self.recovery_enabled().then_some(error);
+        error
     }
     #[cfg(test)]
     pub(crate) async fn get_with<F, Fut>(&self, issue: F) -> Result<Grant>
@@ -213,12 +352,10 @@ impl Auth {
             .map_err(|_| Error::AuthUnavailable)?;
         let now = self.now();
         if s.held {
-            return Err(Error::AuthBinding);
+            return Err(s.terminal.unwrap_or(Error::AuthBinding));
         }
         if now < s.last_wall {
-            s.held = true;
-            self.validated_until.store(0, Ordering::SeqCst);
-            return Err(Error::Clock);
+            return Err(self.terminal(&mut s, Error::Clock));
         }
         s.last_wall = now;
         if let Some(g) = &s.grant {
@@ -226,52 +363,109 @@ impl Auth {
                 return Ok(g.clone());
             }
         }
-        let generation = s.generation.checked_add(1).ok_or(Error::AuthLifetime)?;
+        let mut until = Instant::now() + AUTH_ATTEMPT_TIMEOUT;
+        if let (Some(runtime), Some(outage)) = (self.recovery.get(), s.outage.as_mut()) {
+            let mono = Instant::now();
+            if mono >= outage.deadline {
+                return Err(self.terminal(&mut s, Error::AuthRecoveryExhausted));
+            }
+            if mono < outage.retry_at {
+                return Err(Error::AuthUnavailable);
+            }
+            let deadline = outage.deadline;
+            // Reserve the next send time before waiting on Redis or auth, so
+            // cancellation and concurrently waking lanes cannot cause a burst.
+            outage.retry_at = mono + AUTH_RETRY_SPACING;
+            match tokio::time::timeout_at(deadline, runtime.reconcile_pending()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(Error::RedisUnavailable)) => {
+                    return Err(if Instant::now() < deadline {
+                        Error::AuthUnavailable
+                    } else {
+                        self.terminal(&mut s, Error::AuthRecoveryExhausted)
+                    })
+                }
+                Ok(Err(error)) => return Err(self.terminal(&mut s, error)),
+                Err(_) => return Err(self.terminal(&mut s, Error::AuthRecoveryExhausted)),
+            }
+            if Instant::now() >= deadline {
+                return Err(self.terminal(&mut s, Error::AuthRecoveryExhausted));
+            }
+            // Space actual ISSUANCE sends, not only the start of reconciliation.
+            outage.retry_at = Instant::now() + AUTH_RETRY_SPACING;
+            until = deadline.min(Instant::now() + AUTH_ATTEMPT_TIMEOUT);
+        }
+        let Some(generation) = s.generation.checked_add(1).filter(|g| *g < QUARANTINED) else {
+            return Err(self.terminal(&mut s, Error::AuthLifetime));
+        };
         s.generation = generation;
         // Invalidate cached credentials BEFORE await. If a read-only issuance
         // is cancelled, the next command must issue and validate a fresh grant;
         // it cannot reuse the old one. Security failures still latch terminal.
         s.grant = None;
-        let response = tokio::time::timeout(Duration::from_secs(5), issue())
+        let response = tokio::time::timeout_at(until, issue())
             .await
             .unwrap_or(Err(AttemptFailure::Local(Error::AuthUnavailable)));
+        if s.outage
+            .as_ref()
+            .is_some_and(|o| Instant::now() >= o.deadline)
+        {
+            return Err(self.terminal(&mut s, Error::AuthRecoveryExhausted));
+        }
         let (token, d) = match response {
             Ok(v) => v,
             Err(failure) => {
-                // Recovery is not enabled. The typed failure survives to this
-                // decision, but all existing terminal/transient rules stand.
-                let e = failure.disposition();
-                s.held = !e.retryable();
-                if s.held {
-                    self.validated_until.store(0, Ordering::SeqCst);
+                if self.recovery_enabled()
+                    && s.last_expiry.is_some()
+                    && matches!(
+                        failure,
+                        AttemptFailure::Provider {
+                            stage: AuthStage::Issuance,
+                            status: None,
+                            availability_candidate: Some(
+                                AvailabilityCandidate::IssuanceOpaqueConnectNoResponse
+                            ),
+                            ..
+                        }
+                    )
+                {
+                    self.quarantine();
+                    let mono = Instant::now();
+                    s.outage.get_or_insert(AuthOutage {
+                        deadline: mono + AUTH_RECOVERY_BUDGET,
+                        retry_at: mono + AUTH_RETRY_SPACING,
+                    });
+                    return Err(Error::AuthUnavailable);
                 }
-                return Err(e);
+                let e = failure.disposition();
+                return Err(if e.retryable() {
+                    e
+                } else {
+                    self.terminal(&mut s, e)
+                });
             }
         };
         let end = self.now();
         if end < now {
-            s.held = true;
-            self.validated_until.store(0, Ordering::SeqCst);
-            return Err(Error::Clock);
+            return Err(self.terminal(&mut s, Error::Clock));
         }
         let g = match validate(token, &d, &self.account, end, Instant::now(), generation) {
             Ok(g) => g,
-            Err(e) => {
-                s.held = true;
-                self.validated_until.store(0, Ordering::SeqCst);
-                return Err(e);
-            }
+            Err(e) => return Err(self.terminal(&mut s, e)),
         };
         if s.last_expiry.is_some_and(|old| g.expires_at_ms <= old) {
-            s.held = true;
-            self.validated_until.store(0, Ordering::SeqCst);
-            return Err(Error::AuthLifetime);
+            return Err(self.terminal(&mut s, Error::AuthLifetime));
         }
         s.last_expiry = Some(g.expires_at_ms);
         self.validated_until
             .store(g.expires_at_ms, Ordering::SeqCst);
         self.validated_generation
             .store(g.generation, Ordering::SeqCst);
+        if self.first_admitted_generation.load(Ordering::SeqCst) == QUARANTINED {
+            self.first_admitted_generation
+                .store(g.generation, Ordering::SeqCst);
+        }
+        s.outage = None;
         s.grant = Some(g.clone());
         s.last_wall = end;
         s.held = false;
@@ -321,8 +515,244 @@ pub(crate) fn fixture_grant() -> Grant {
     }
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use broker_finam::{PrimaryGetFailure, PrimaryGetReason};
+
+    struct FixtureResolver;
+
+    impl reqwest::dns::Resolve for FixtureResolver {
+        fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            Box::pin(async { Err(std::io::Error::other("synthetic opaque connect").into()) })
+        }
+    }
+
+    async fn local_opaque_error() -> reqwest::Error {
+        reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(FixtureResolver))
+            .build()
+            .unwrap()
+            .post("https://a1-fixture.invalid/v1/sessions")
+            .send()
+            .await
+            .unwrap_err()
+    }
+
+    async fn observed_20261214_connect() -> PrimaryGetRejection {
+        // Populate the actual typed diagnostic from the sanitized 05:00:11
+        // projection, not a purported reconstruction of the raw network error.
+        let error = local_opaque_error().await;
+        let mut r = PrimaryGetRejection::transport(error, false, &Default::default());
+        r.failure = PrimaryGetFailure::Unavailable;
+        r.reason = PrimaryGetReason::UnknownTransport;
+        let t = r.metadata.transport.as_mut().unwrap();
+        t.is_connect = true;
+        t.is_request = true;
+        t.is_timeout = false;
+        t.is_body = false;
+        t.is_decode = false;
+        t.tls_error = false;
+        t.source_truncated = false;
+        t.source_depth = 2;
+        assert!(!t.io.is_empty());
+        t.io.truncate(1);
+        t.io[0].kind = "Other".into();
+        t.io[0].raw_os_error = None;
+        r
+    }
+
+    pub(crate) async fn fixture_issue(a: &Auth, ttl_ms: i64) -> Result<Grant> {
+        a.get_with(|| async { Ok((AccessToken::new("fixture-only"), details(a.now() + ttl_ms))) })
+            .await
+    }
+
+    pub(crate) async fn fixture_renew_now(a: &Auth) {
+        a.state.lock().await.grant.as_mut().unwrap().renew_at = Instant::now();
+    }
+
+    pub(crate) async fn fixture_opaque_failure(a: &Auth) -> Result<Grant> {
+        let evidence = observed_20261214_connect().await;
+        a.get_with_attempt(|| async {
+            Err(AttemptFailure::Provider {
+                stage: AuthStage::Issuance,
+                status: None,
+                disposition: transport_disposition(&evidence),
+                availability_candidate: issuance_availability_candidate(
+                    AuthStage::Issuance,
+                    None,
+                    Some(&evidence),
+                ),
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn fixture_outage_deadline(a: &Auth) -> Instant {
+        a.state.lock().await.outage.as_ref().unwrap().deadline
+    }
+
+    pub(crate) async fn fixture_allow_retry(a: &Auth) {
+        a.state.lock().await.outage.as_mut().unwrap().retry_at = Instant::now();
+    }
+
+    pub(crate) async fn fixture_exhaust(a: &Auth) {
+        a.state.lock().await.outage.as_mut().unwrap().deadline = Instant::now();
+    }
+
+    pub(crate) async fn fixture_http_denial(a: &Auth, status: u16) -> Result<Grant> {
+        a.get_with_attempt(|| async {
+            Err(a.reject(
+                FinamError::Api {
+                    status,
+                    body_kind: None,
+                    body_keys: vec![],
+                    body_len: 0,
+                    body_sha256: crate::digest(b""),
+                },
+                AuthStage::Issuance,
+            ))
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a1_opaque_candidate_requires_issuance_and_complete_positive_evidence() {
+        let observed = observed_20261214_connect().await;
+        assert_eq!(
+            issuance_availability_candidate(AuthStage::Issuance, None, Some(&observed)),
+            Some(AvailabilityCandidate::IssuanceOpaqueConnectNoResponse)
+        );
+        assert!(!observed.retryable()); // Shared GET policy stays unchanged.
+        assert_eq!(
+            issuance_availability_candidate(AuthStage::TokenDetails, None, Some(&observed)),
+            None
+        );
+        for status in [200, 401, 403, 429, 503] {
+            assert_eq!(
+                issuance_availability_candidate(AuthStage::Issuance, Some(status), Some(&observed)),
+                None
+            );
+        }
+        assert_eq!(
+            issuance_availability_candidate(AuthStage::Issuance, None, None),
+            None
+        );
+        for mutate in [
+            |r: &mut PrimaryGetRejection| r.metadata.http_status = Some(401),
+            |r: &mut PrimaryGetRejection| r.metadata.transport_complete = true,
+            |r: &mut PrimaryGetRejection| r.metadata.declared_body_bytes = Some(0),
+            |r: &mut PrimaryGetRejection| r.metadata.observed_body_bytes = 1,
+            |r: &mut PrimaryGetRejection| r.metadata.response_sha256 = Some("a".repeat(64)),
+            |r: &mut PrimaryGetRejection| r.metadata.transport = None,
+            |r: &mut PrimaryGetRejection| r.reason = PrimaryGetReason::Connect,
+            |r: &mut PrimaryGetRejection| r.metadata.transport.as_mut().unwrap().tls_error = true,
+            |r: &mut PrimaryGetRejection| {
+                r.metadata.transport.as_mut().unwrap().source_truncated = true
+            },
+            |r: &mut PrimaryGetRejection| r.metadata.transport.as_mut().unwrap().source_depth = 3,
+            |r: &mut PrimaryGetRejection| r.metadata.transport.as_mut().unwrap().is_timeout = true,
+            |r: &mut PrimaryGetRejection| r.metadata.transport.as_mut().unwrap().is_connect = false,
+            |r: &mut PrimaryGetRejection| r.metadata.transport.as_mut().unwrap().is_request = false,
+            |r: &mut PrimaryGetRejection| r.metadata.transport.as_mut().unwrap().is_body = true,
+            |r: &mut PrimaryGetRejection| r.metadata.transport.as_mut().unwrap().is_decode = true,
+            |r: &mut PrimaryGetRejection| r.metadata.transport.as_mut().unwrap().io.clear(),
+            |r: &mut PrimaryGetRejection| {
+                r.metadata.transport.as_mut().unwrap().io[0].raw_os_error = Some(13)
+            },
+            |r: &mut PrimaryGetRejection| {
+                r.metadata.transport.as_mut().unwrap().io[0].kind = "PermissionDenied".into()
+            },
+        ] as [fn(&mut PrimaryGetRejection); 18]
+        {
+            let mut unrelated = observed.clone();
+            mutate(&mut unrelated);
+            assert_eq!(
+                issuance_availability_candidate(AuthStage::Issuance, None, Some(&unrelated)),
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a1_candidate_is_not_runtime_authority_to_retry_or_publish() {
+        let a = Auth::new(SecretToken::new("fixture-only"), "selected".into()).unwrap();
+        let g = a
+            .get_with(|| async {
+                Ok((
+                    AccessToken::new("fixture-access"),
+                    details(Utc::now().timestamp_millis() + 900000),
+                ))
+            })
+            .await
+            .unwrap();
+        a.state.lock().await.grant.as_mut().unwrap().renew_at = Instant::now();
+        let failure = AttemptFailure::Provider {
+            stage: AuthStage::Issuance,
+            status: None,
+            disposition: Error::AuthBinding,
+            availability_candidate: issuance_availability_candidate(
+                AuthStage::Issuance,
+                None,
+                Some(&observed_20261214_connect().await),
+            ),
+        };
+        assert_eq!(
+            a.get_with_attempt(|| async { Err(failure) }).await.err(),
+            Some(Error::AuthBinding)
+        );
+        assert!(!a.authorization_alive(a.now()));
+        assert_eq!(a.generation(), g.generation);
+        assert_eq!(
+            a.get_with_attempt(|| async { panic!("no second ISSUANCE under Disabled policy") })
+                .await
+                .err(),
+            Some(Error::AuthBinding)
+        );
+    }
+
+    #[tokio::test]
+    async fn a1_actual_tls_handshake_rejection_is_not_opaque_availability() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("https://{}/v1/sessions", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut record = [0; 5];
+            socket.read_exact(&mut record).await.unwrap();
+            assert_eq!(record[0], 22); // TLS handshake record.
+            let len = usize::from(u16::from_be_bytes([record[3], record[4]]));
+            let mut hello = vec![0; len];
+            socket.read_exact(&mut hello).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let error = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap()
+            .post(endpoint)
+            .send()
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert!(PrimaryGetRejection::transport_diagnostic(&error).tls_error);
+        let a = Auth::new(SecretToken::new("fixture-only"), "selected".into()).unwrap();
+        assert_eq!(
+            a.reject(FinamError::Http(error), AuthStage::Issuance),
+            AttemptFailure::Provider {
+                stage: AuthStage::Issuance,
+                status: None,
+                disposition: Error::AuthBinding,
+                availability_candidate: None,
+            }
+        );
+    }
+
     #[test]
     fn auth_http_allowlist_is_closed_and_diagnostics_have_separate_caps() {
         let a = Auth::new(
@@ -349,6 +779,7 @@ mod tests {
                     stage: AuthStage::TokenDetails,
                     status: Some(code),
                     disposition: expected,
+                    availability_candidate: None,
                 }
             );
         }
@@ -396,6 +827,7 @@ mod tests {
                     stage,
                     status: Some(401),
                     disposition: Error::AuthBinding,
+                    availability_candidate: None,
                 }
             );
             let first = a.get_with_attempt(|| async { Err(denied) }).await;

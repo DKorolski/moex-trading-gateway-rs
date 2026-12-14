@@ -25,10 +25,16 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct Continuous {
     pub mode: ContinuousMode,
+    /// Opt in only after the ISSUANCE transport recovery slice is qualified.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auth_opaque_connect_recovery: bool,
     pub state_dir: PathBuf,
     pub calendar_policy_file: PathBuf,
     pub retention: Retention,
     pub capacity: Capacity,
+}
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

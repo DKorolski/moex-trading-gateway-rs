@@ -14,6 +14,329 @@ use crate::{
 use serde_json::json;
 use std::sync::atomic::Ordering;
 
+async fn a1_fixture() -> (Directory, Config, Arc<Runtime>, Arc<crate::auth::Auth>) {
+    let (root, mut c) = fixture().await;
+    let binding = c.dataset_binding().unwrap();
+    assert!(!c.continuous.as_ref().unwrap().auth_opaque_connect_recovery);
+    c.continuous.as_mut().unwrap().auth_opaque_connect_recovery = true;
+    assert_eq!(c.dataset_binding().unwrap(), binding);
+    let r = Runtime::open(&c, instance_token(&c).unwrap())
+        .await
+        .unwrap();
+    let a = crate::auth::Auth::new(
+        broker_finam::SecretToken::new("dummy-a1"),
+        "selected".into(),
+    )
+    .unwrap();
+    a.enable_recovery(r.clone()).unwrap();
+    (root, c, r, a)
+}
+
+#[tokio::test]
+#[ignore = "requires disposable local Redis"]
+async fn a1_transport_recovery_fences_m1_m10_plan_and_eod() {
+    use crate::auth::tests::*;
+    use crate::m10::store::Eod;
+    let (_root, c, r, a) = a1_fixture().await;
+    let i = ShadowInstrument::Imoexf;
+    let day = crate::m10::calendar::day_start(now()).unwrap() - 86400000;
+    let p = plan(i, day);
+    let source = Publisher::connect(&c.redis_url, &c.prefix(), i)
+        .await
+        .unwrap()
+        .with_runtime(Some(r.clone()));
+    assert_eq!(
+        Store::new(source.clone(), &c.prefix(), i)
+            .append_session(&Session::Plan(p.clone()))
+            .await
+            .err(),
+        Some(Error::LifecycleHold)
+    );
+    let g1 = fixture_issue(&a, 900000).await.unwrap();
+    let mut stale = source.clone();
+    stale.set_auth_permit(a.publication_permit(g1.generation).unwrap());
+    let store = Store::new(stale.clone(), &c.prefix(), i);
+    fixture_renew_now(&a).await;
+    // Routine rotation still permits an already-verified WS subscription.
+    let routine = fixture_issue(&a, 1000000).await.unwrap();
+    assert!(routine.generation > g1.generation);
+    assert_eq!(stale.check_auth_permit(), Ok(()));
+    fixture_renew_now(&a).await;
+    assert_eq!(
+        fixture_opaque_failure(&a).await.err(),
+        Some(Error::AuthUnavailable)
+    );
+    assert_eq!(
+        store.append_session(&Session::Plan(p.clone())).await.err(),
+        Some(Error::AuthUnavailable)
+    );
+    assert!(!a.authorization_alive(a.now()));
+    let deadline = fixture_outage_deadline(&a).await;
+    let (f, g, h) = tokio::join!(
+        fixture_issue(&a, 1100000),
+        fixture_issue(&a, 1100000),
+        fixture_issue(&a, 1100000)
+    );
+    assert!([f, g, h]
+        .into_iter()
+        .all(|v| v.err() == Some(Error::AuthUnavailable)));
+    assert_eq!(a.generation(), routine.generation);
+    fixture_allow_retry(&a).await;
+    assert_eq!(
+        fixture_opaque_failure(&a).await.err(),
+        Some(Error::AuthUnavailable)
+    );
+    assert_eq!(fixture_outage_deadline(&a).await, deadline);
+    assert_eq!(counts(&c).await.values().sum::<usize>(), 0);
+    fixture_allow_retry(&a).await;
+    let (a1, a2, a3) = tokio::join!(
+        fixture_issue(&a, 1100000),
+        fixture_issue(&a, 1200000),
+        fixture_issue(&a, 1300000)
+    );
+    let current = a1.unwrap();
+    assert_eq!(a2.unwrap().generation, current.generation);
+    assert_eq!(a3.unwrap().generation, current.generation);
+    assert!(current.generation > routine.generation);
+    assert_eq!(stale.check_auth_permit(), Err(Error::AuthUnavailable));
+    let mut fresh = source;
+    fresh.set_auth_permit(a.publication_permit(current.generation).unwrap());
+    let trusted = Store::new(fresh.clone(), &c.prefix(), i);
+    let first = row(i, p.labels[0] - 60000);
+    assert_eq!(
+        stale.publish(&first).await.err(),
+        Some(Error::AuthUnavailable)
+    );
+    assert_eq!(
+        trusted
+            .append_session(&Session::Plan(p.clone()))
+            .await
+            .unwrap(),
+        crate::publication::Published::Appended
+    );
+    fresh.publish(&first).await.unwrap();
+    for label in &p.labels {
+        let slot = Slot::historical_fixture(&p, *label, crate::m10::tests::raw(&p, *label, &[]));
+        assert_eq!(
+            store.append_slot(&slot, &p).await.err(),
+            Some(Error::AuthUnavailable)
+        );
+        trusted.append_slot(&slot, &p).await.unwrap();
+    }
+    let eod = Eod::build(p.clone(), trusted.day_slots(&p).await.unwrap(), now()).unwrap();
+    assert_eq!(
+        store.append_session(&Session::Eod(eod.clone())).await.err(),
+        Some(Error::AuthUnavailable)
+    );
+    trusted.append_session(&Session::Eod(eod)).await.unwrap();
+    assert!(!r.has_holds());
+    r.finish(true, false).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable local Redis"]
+async fn a1_recovery_reconciles_real_pending_commit_and_seals_delayed_old_requests() {
+    use crate::auth::tests::*;
+    for committed in [false, true] {
+        let (_root, c, r, a) = a1_fixture().await;
+        let i = ShadowInstrument::Imoexf;
+        let g = fixture_issue(&a, 900000).await.unwrap();
+        let mut writer = Publisher::connect(&c.redis_url, &c.prefix(), i)
+            .await
+            .unwrap()
+            .with_runtime(Some(r.clone()));
+        writer.set_auth_permit(a.publication_permit(g.generation).unwrap());
+        r.before_write.active.store(true, Ordering::SeqCst);
+        r.after_write.active.store(committed, Ordering::SeqCst);
+        let mut conn = data::connection(&c).await.unwrap();
+        let proposed = row(i, now() - 120000);
+        let task = tokio::spawn(async move { writer.publish(&proposed).await });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            r.before_write.entered.notified(),
+        )
+        .await
+        .unwrap();
+        let (code, keys, args) = r.before_write.wire.lock().unwrap().clone().unwrap();
+        if committed {
+            r.before_write.release.notify_one();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                r.after_write.entered.notified(),
+            )
+            .await
+            .unwrap();
+        }
+        fixture_renew_now(&a).await;
+        assert_eq!(
+            fixture_opaque_failure(&a).await.err(),
+            Some(Error::AuthUnavailable)
+        );
+        if committed {
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        } else {
+            r.before_write.release.notify_one();
+            assert_eq!(task.await.unwrap().err(), Some(Error::AuthUnavailable));
+        }
+        assert_eq!(
+            counts(&c).await.values().sum::<usize>(),
+            usize::from(committed)
+        );
+        fixture_allow_retry(&a).await;
+        let recovered = fixture_issue(&a, 1000000).await.unwrap();
+        assert!(recovered.generation > g.generation);
+        let script = redis::Script::new(&code);
+        let mut q = script.prepare_invoke();
+        for key in keys {
+            q.key(key);
+        }
+        for arg in args {
+            q.arg(arg);
+        }
+        let delayed: Vec<String> = q.invoke_async(&mut conn).await.unwrap();
+        assert_eq!(delayed, ["LIFECYCLE_HOLD"]);
+        assert_eq!(
+            counts(&c).await.values().sum::<usize>(),
+            usize::from(committed)
+        );
+        assert!(!r.has_holds());
+        r.finish(true, false).await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable local Redis"]
+async fn a1_exhaustion_and_security_failures_are_terminal_globally() {
+    use crate::auth::tests::*;
+    let (_root, c, r, a) = a1_fixture().await;
+    let i = ShadowInstrument::Imoexf;
+    fixture_issue(&a, 900000).await.unwrap();
+    fixture_renew_now(&a).await;
+    assert_eq!(
+        fixture_opaque_failure(&a).await.err(),
+        Some(Error::AuthUnavailable)
+    );
+    fixture_exhaust(&a).await;
+    for _ in 0..2 {
+        assert_eq!(
+            fixture_issue(&a, 1000000).await.err(),
+            Some(Error::AuthRecoveryExhausted)
+        );
+    }
+    r.latch(i, 60, Error::AuthRecoveryExhausted).unwrap();
+    let holds: BTreeMap<String, Hold> = r.disk.read("holds.json").unwrap();
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds["global"].reason, Error::AuthRecoveryExhausted);
+    r.finish(true, true).await.unwrap();
+    drop(a);
+    drop(r);
+    {
+        let disk = disk::Disk::lock(&c, false).unwrap();
+        let persisted: BTreeMap<String, Hold> = disk.read("holds.json").unwrap();
+        assert_eq!(persisted["global"].reason, Error::AuthRecoveryExhausted);
+    }
+    for code in [401, 403] {
+        let (_root, _, r, a) = a1_fixture().await;
+        fixture_issue(&a, 900000).await.unwrap();
+        fixture_renew_now(&a).await;
+        assert_eq!(
+            fixture_opaque_failure(&a).await.err(),
+            Some(Error::AuthUnavailable)
+        );
+        fixture_allow_retry(&a).await;
+        assert_eq!(
+            fixture_http_denial(&a, code).await.err(),
+            Some(Error::AuthBinding)
+        );
+        assert_eq!(
+            fixture_issue(&a, 1000000).await.err(),
+            Some(Error::AuthBinding)
+        );
+        assert!(!a.authorization_alive(a.now()));
+        r.finish(true, false).await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable local Redis"]
+async fn a1_cold_start_and_lost_redis_authority_never_open_admission() {
+    use crate::auth::tests::*;
+    {
+        let (_root, _, r, a) = a1_fixture().await;
+        assert_eq!(
+            fixture_opaque_failure(&a).await.err(),
+            Some(Error::AuthBinding)
+        );
+        assert_eq!(
+            fixture_issue(&a, 1000000).await.err(),
+            Some(Error::AuthBinding)
+        );
+        assert!(!a.authorization_alive(a.now()));
+        r.finish(true, false).await.unwrap();
+    }
+    let (_root, c, r, a) = a1_fixture().await;
+    let verified = fixture_issue(&a, 900000).await.unwrap();
+    fixture_renew_now(&a).await;
+    assert_eq!(
+        fixture_opaque_failure(&a).await.err(),
+        Some(Error::AuthUnavailable)
+    );
+    let mut conn = data::connection(&c).await.unwrap();
+    let deleted: u64 = redis::cmd("DEL")
+        .arg(format!("{}:started", c.prefix()))
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1);
+    fixture_allow_retry(&a).await;
+    assert_eq!(
+        fixture_issue(&a, 1000000).await.err(),
+        Some(Error::LifecycleHold)
+    );
+    assert_eq!(a.generation(), verified.generation);
+    assert!(!a.authorization_alive(a.now()));
+    assert_eq!(
+        a.check_generation(verified.generation),
+        Err(Error::AuthUnavailable)
+    );
+    assert!(r.broken_identity.load(Ordering::SeqCst));
+    assert_eq!(counts(&c).await.values().sum::<usize>(), 0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable local Redis"]
+async fn a1_stop_cancels_pending_reconciliation_and_preserves_terminal_witness() {
+    use crate::auth::tests::*;
+    let (_root, c, r, a) = a1_fixture().await;
+    fixture_issue(&a, 900000).await.unwrap();
+    fixture_renew_now(&a).await;
+    assert_eq!(
+        fixture_opaque_failure(&a).await.err(),
+        Some(Error::AuthUnavailable)
+    );
+    fixture_allow_retry(&a).await;
+    r.after_read_barrier.active.store(true, Ordering::SeqCst);
+    let task = {
+        let a = a.clone();
+        tokio::spawn(async move { fixture_issue(&a, 1000000).await })
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        r.after_read_barrier.entered.notified(),
+    )
+    .await
+    .unwrap();
+    task.abort();
+    assert!(matches!(task.await, Err(e) if e.is_cancelled()));
+    assert!(!a.authorization_alive(a.now()));
+    assert_eq!(counts(&c).await.values().sum::<usize>(), 0);
+    r.finish(true, false).await.unwrap();
+    let attempt: Attempt = r.disk.read("attempt.json").unwrap();
+    assert_eq!(attempt.phase, "terminal");
+    assert!(attempt.orderly);
+}
+
 #[tokio::test]
 #[ignore = "requires disposable local Redis"]
 async fn night_startup_reject_preserves_prior_terminal_and_never_looks_orderly() {

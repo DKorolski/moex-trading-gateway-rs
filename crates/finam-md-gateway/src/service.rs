@@ -85,6 +85,18 @@ impl Upstream {
     pub(crate) fn auth_generation(&self) -> u64 {
         self.auth.generation()
     }
+    pub(crate) fn auth_recovery_enabled(&self) -> bool {
+        self.auth.recovery_enabled()
+    }
+    pub(crate) fn check_auth_generation(&self, generation: u64) -> Result<()> {
+        self.auth.check_generation(generation)
+    }
+    pub(crate) fn publication_permit(
+        &self,
+        generation: u64,
+    ) -> Result<Option<crate::auth::PublicationPermit>> {
+        self.auth.publication_permit(generation)
+    }
     fn schedule_cache(&self, i: ShadowInstrument) -> Result<Arc<ScheduleCache>> {
         Ok(self
             .calendars
@@ -124,7 +136,9 @@ impl Upstream {
         *refresh = Instant::now() + Duration::from_secs(5);
         let fetched = async {
             let g = self.grant().await?;
-            self.schedule_observed(i, &g.token, j, tf).await
+            let snapshot = self.schedule_observed(i, &g.token, j, tf).await?;
+            self.check_auth_generation(g.generation)?;
+            Ok(snapshot)
         }
         .await;
         let raw = match fetched {
@@ -361,6 +375,13 @@ async fn supervise(c: Config, auth: Arc<Upstream>) -> Result<()> {
     } else {
         None
     };
+    if c.continuous
+        .as_ref()
+        .is_some_and(|k| k.auth_opaque_connect_recovery)
+    {
+        auth.auth
+            .enable_recovery(runtime.clone().ok_or(Error::Config)?)?;
+    }
     let mut tasks = tokio::task::JoinSet::new();
     let mut workers = 0usize;
     for i in &c.instruments {
@@ -383,13 +404,7 @@ async fn supervise(c: Config, auth: Arc<Upstream>) -> Result<()> {
                             return (false, Err(error));
                         }
                     }
-                    if matches!(
-                        e,
-                        Error::AuthBinding
-                            | Error::AuthLifetime
-                            | Error::Clock
-                            | Error::LifecycleHold
-                    ) {
+                    if crate::continuous::security(e) {
                         let _ = s.send(true);
                     }
                     let _ = j.emit(
@@ -419,13 +434,7 @@ async fn supervise(c: Config, auth: Arc<Upstream>) -> Result<()> {
                     }
                 }
                 let _ = j.emit(
-                    if matches!(
-                        e,
-                        Error::AuthBinding
-                            | Error::AuthLifetime
-                            | Error::Clock
-                            | Error::LifecycleHold
-                    ) {
+                    if crate::continuous::security(e) {
                         Event::SecurityHold
                     } else {
                         Event::SourceHold
@@ -586,10 +595,7 @@ async fn worker_feed(
         match result {
             Ok(()) => break,
             Err(e) if !e.retryable() => {
-                if matches!(
-                    e,
-                    Error::AuthBinding | Error::AuthLifetime | Error::Clock | Error::LifecycleHold
-                ) {
+                if crate::continuous::security(e) {
                     let _ = stop.send(true);
                 }
                 return Err(e);
@@ -830,7 +836,7 @@ async fn iteration(
     coverage.send_replace(None);
     let _coverage_guard = ClearCoverage(coverage.clone());
     let setup = async {
-        let publisher = Publisher::connect(&c.redis_url, &c.prefix(), i)
+        let mut publisher = Publisher::connect(&c.redis_url, &c.prefix(), i)
             .await?
             .with_runtime(j.runtime().cloned());
         j.emit(Event::RedisConnected, gen, Details::default())?;
@@ -845,6 +851,7 @@ async fn iteration(
         )?;
         let _calendar = auth.calendar(i, &j, 60).await?;
         let grant = auth.grant().await?;
+        publisher.set_auth_permit(auth.publication_permit(grant.generation)?);
         j.emit(
             Event::AuthReady,
             gen,
@@ -864,6 +871,7 @@ async fn iteration(
         _=wait_stop(&mut stop)=>return Ok(()),
         result=recovery.limit(setup)=>result?,
     };
+    let subscription_auth_generation = grant.generation;
     let (tx, mut frames) = mpsc::channel(1024);
     let sent = Arc::new(AtomicBool::new(false));
     let mut handle = tokio::spawn(pump(
@@ -938,7 +946,7 @@ async fn iteration(
                  _=refresh.tick()=>{if renewal.is_empty(){let a=auth.clone();renewal.spawn(async move{a.grant().await});}},
                  outcome=renewal.join_next(),if !renewal.is_empty()=>{match outcome.ok_or(Error::AuthUnavailable)?.map_err(|_|Error::AuthUnavailable)?{Ok(g)=>j.emit(Event::AuthReady,gen,Details{auth_generation:Some(g.generation),expires_at_ms:Some(g.expires_at_ms),..Default::default()})?,Err(e)if e.retryable()=>{},Err(e)=>return Err(e)}},
                  _=tick.tick()=>{
-                  let now=auth.now();if !auth.auth.authorization_alive(now){return Err(Error::AuthUnavailable)}let closed:Vec<_>=pending.keys().copied().take_while(|k|k.saturating_add(61000)<=now).collect();
+                  let now=auth.now();if !auth.auth.authorization_alive(now){return Err(Error::AuthUnavailable)}publisher.check_auth_permit()?;let closed:Vec<_>=pending.keys().copied().take_while(|k|k.saturating_add(61000)<=now).collect();
                   for key in closed {let (mut bar,received)=pending.remove(&key).ok_or(Error::Range)?;bar.is_final=true;
                    let source=if bar.source_kind==broker_core::MarketDataSourceKind::LiveStream{Origin::WsObserved}else{Origin::RestRecovery};
                    // A forming row was received earlier; finalization time is separate from
@@ -951,14 +959,15 @@ async fn iteration(
                     last_verified_ws_close=Some(last_verified_ws_close.map_or(record.close_ms,|old|old.max(record.close_ms)));
                    }
                   }
-                  if let Some(from_ms)=bound_from {coverage.send_replace(Some(crate::m10::Coverage{generation:gen,from_ms,through_ms:(now-1000).div_euclid(60000)*60000,observed_at_ms:now}));}
+                  publisher.check_auth_permit()?;
+                  if let Some(from_ms)=bound_from {coverage.send_replace(Some(crate::m10::Coverage{generation:gen,from_ms,through_ms:(now-1000).div_euclid(60000)*60000,observed_at_ms:now,auth_generation:subscription_auth_generation}));}
                   // Schedule HTTP never blocks the physical pump. This finite
                   // branch is raced by STOP and the same active recovery budget.
                   let _cal=auth.calendar(i,&j,60).await?;
                   let phase=auth.authority(i).phase;
                   availability.emit_m1(&j,gen,None,auth.authority(i),&data_recovery,&recovery,auth.auth_generation())?;
                   let fresh=last_verified_ws_close.is_some_and(|close|close<=now&&now.saturating_sub(close)<=180000);
-                  if bound&&!ready&&matches!(phase,crate::availability::Phase::Trading|crate::availability::Phase::Auction)&&pending.iter().all(|(k,_)|k.saturating_add(61000)>now)&&fresh{let cp=publisher.checkpoint().await?;j.emit(Event::Ready,gen,Details{cursor_open_ms:cp.as_ref().map(|r|r.open_ms),fresh_bar_observed:Some(true),..Default::default()})?;ready=true;}
+                  if bound&&!ready&&matches!(phase,crate::availability::Phase::Trading|crate::availability::Phase::Auction)&&pending.iter().all(|(k,_)|k.saturating_add(61000)>now)&&fresh{let cp=publisher.checkpoint().await?;publisher.check_auth_permit()?;j.emit(Event::Ready,gen,Details{cursor_open_ms:cp.as_ref().map(|r|r.open_ms),fresh_bar_observed:Some(true),..Default::default()})?;ready=true;}
                   if ready&&!fresh{ready=false;j.emit(Event::TransportObserving,gen,Details{fresh_bar_observed:Some(false),..Default::default()})?;}
                   if ready&&!matches!(phase,crate::availability::Phase::Trading|crate::availability::Phase::Auction){ready=false;j.emit(Event::TransportObserving,gen,Details{fresh_bar_observed:Some(false),..Default::default()})?;}
                   if stable_connection(observing_since,Instant::now()){progress.store(true,Ordering::SeqCst);recovery.progressed();}
@@ -1117,6 +1126,8 @@ async fn resync(
             ClosedM1RequestPlan::new(begin, finish, vec![finish]).map_err(|_| Error::Range)?;
         attempt = attempt.checked_add(1).ok_or(Error::Range)?;
         let evidence = rest_resync::fetch(a, i, &g, &plan, j, gen, attempt).await?;
+        p.check_auth_permit()?;
+        a.check_auth_generation(g.generation)?;
         // The endpoint is usable now. Enforce the retained remainder BEFORE
         // admission, canonical writes, CAS and readback, not after a new error.
         recovery.usable()?;
@@ -1155,11 +1166,13 @@ async fn resync(
         start = end;
         recovery.resolved_through(end);
     }
+    let cursor = p.checkpoint().await?.map(|r| r.open_ms);
+    p.check_auth_permit()?;
     j.emit(
         Event::ResyncCompleted,
         gen,
         Details {
-            cursor_open_ms: p.checkpoint().await?.map(|r| r.open_ms),
+            cursor_open_ms: cursor,
             ..Default::default()
         },
     )

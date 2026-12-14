@@ -150,6 +150,7 @@ pub struct Publisher {
     stream: String,
     instrument: ShadowInstrument,
     runtime: Option<std::sync::Arc<crate::continuous::Runtime>>,
+    auth_permit: Option<crate::auth::PublicationPermit>,
 }
 pub(crate) const APPEND: &str = r#"
 local kind=redis.call('TYPE',KEYS[1]).ok
@@ -182,6 +183,7 @@ impl Publisher {
             stream: format!("{prefix}:{}:m1", i.symbol().to_ascii_lowercase()),
             instrument: i,
             runtime: None,
+            auth_permit: None,
         })
     }
     pub(crate) fn with_runtime(
@@ -190,6 +192,12 @@ impl Publisher {
     ) -> Self {
         self.runtime = r;
         self
+    }
+    pub(crate) fn set_auth_permit(&mut self, permit: Option<crate::auth::PublicationPermit>) {
+        self.auth_permit = permit;
+    }
+    pub(crate) fn check_auth_permit(&self) -> Result<()> {
+        self.auth_permit.as_ref().map_or(Ok(()), |p| p.check())
     }
     pub(crate) async fn validate_live(&self) -> Result<()> {
         if let Some(r) = &self.runtime {
@@ -206,7 +214,9 @@ impl Publisher {
     ) -> Result<Vec<String>> {
         let mut c = self.conn.clone();
         if let Some(r) = &self.runtime {
-            return r.fenced_write(&mut c, body, keys, args, change).await;
+            return r
+                .fenced_write(&mut c, body, keys, args, change, self.auth_permit.as_ref())
+                .await;
         }
         let script = redis::Script::new(body);
         let mut q = script.prepare_invoke();

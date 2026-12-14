@@ -129,10 +129,14 @@ fn hash<T: Serialize>(v: &T) -> Result<String> {
         &serde_json::to_vec(v).map_err(|_| Error::LifecycleHold)?,
     ))
 }
-fn security(e: Error) -> bool {
+pub(crate) fn security(e: Error) -> bool {
     matches!(
         e,
-        Error::AuthBinding | Error::AuthLifetime | Error::Clock | Error::LifecycleHold
+        Error::AuthBinding
+            | Error::AuthLifetime
+            | Error::AuthRecoveryExhausted
+            | Error::Clock
+            | Error::LifecycleHold
     )
 }
 fn os_start(pid: u32) -> Option<String> {

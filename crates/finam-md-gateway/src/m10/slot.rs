@@ -17,6 +17,9 @@ pub(crate) struct Coverage {
     pub from_ms: i64,
     pub through_ms: i64,
     pub observed_at_ms: i64,
+    /// Ephemeral admission metadata. This must not change the canonical proof.
+    #[serde(skip)]
+    pub auth_generation: u64,
 }
 impl Coverage {
     pub fn covers(&self, label: i64) -> bool {
