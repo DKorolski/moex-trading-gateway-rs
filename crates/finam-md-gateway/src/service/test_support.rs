@@ -491,6 +491,7 @@ async fn http_peer(mut socket: TcpStream, state: Arc<State>) {
                     101 => Some(503),
                     104 => Some(501),
                     105 => Some(401),
+                    110 => Some(499),
                     _ => None,
                 };
                 if let Some(code) = status {

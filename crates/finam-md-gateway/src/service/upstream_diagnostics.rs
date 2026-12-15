@@ -23,6 +23,27 @@ pub struct Diagnostic {
     pub fetch_reason: Option<PrimaryGetReason>,
     pub retryable: bool,
 }
+
+/// Read-only MD fetch policy, not the shared GET or auth/ISSUANCE policy.
+/// A guarded GET rejected at the HTTP 499 headers supplied no usable snapshot.
+/// Back off and fetch again through the normal admission path.
+pub(super) fn readonly_fetch_error(e: &PrimaryGetRejection, strict: Error) -> Error {
+    let m = &e.metadata;
+    let status_499_before_body = e.failure == PrimaryGetFailure::Integrity
+        && e.reason == PrimaryGetReason::HttpStatus
+        && m.http_status == Some(499)
+        && !m.transport_complete
+        && m.observed_body_bytes == 0
+        && m.response_sha256.is_none();
+    if e.failure == PrimaryGetFailure::Authentication {
+        Error::AuthBinding
+    } else if e.retryable() || status_499_before_body {
+        Error::UpstreamUnavailable
+    } else {
+        strict
+    }
+}
+
 fn emit(j: &Journal, tf: u32, diagnostic: Diagnostic, error: Error) -> Result<()> {
     j.emit_bounded(
         Event::UpstreamRejected,
@@ -44,13 +65,7 @@ pub(super) fn fetch(
     e: PrimaryGetRejection,
     strict: Error,
 ) -> Error {
-    let error = if e.failure == PrimaryGetFailure::Authentication {
-        Error::AuthBinding
-    } else if e.retryable() {
-        Error::UpstreamUnavailable
-    } else {
-        strict
-    };
+    let error = readonly_fetch_error(&e, strict);
     emit(
         j,
         tf,
@@ -67,6 +82,71 @@ pub(super) fn fetch(
     )
     .err()
     .unwrap_or(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn md_http_499_policy_schedule_and_history_keep_strict_neighbors() {
+        let j = Journal::new("md-http-499".into(), ShadowInstrument::Imoexf);
+        for (operation, strict, range) in [
+            (Operation::Schedule, Error::Calendar, None),
+            (Operation::M10History, Error::Protocol, Some((1, 2))),
+        ] {
+            for (status, expected) in [
+                (499, Error::UpstreamUnavailable),
+                (401, Error::AuthBinding),
+                (403, Error::AuthBinding),
+                (404, strict),
+                (498, strict),
+                (501, strict),
+            ] {
+                let e = PrimaryGetRejection::http(
+                    status,
+                    &PrimaryGetMetadata {
+                        declared_body_bytes: Some(47),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                if status == 499 {
+                    // This exception must not leak into authentication or
+                    // other clients of the broker's shared GET classifier.
+                    assert!(!e.retryable());
+                }
+                assert_eq!(fetch(&j, operation, 600, 1, range, e, strict), expected);
+            }
+        }
+        let rows: Vec<_> = j
+            .fixture_lines()
+            .into_iter()
+            .filter(|v| v["details"]["upstream"]["metadata"]["http_status"] == 499)
+            .collect();
+        assert_eq!(rows.len(), 2);
+        for (row, op) in rows.iter().zip(["SCHEDULE", "M10_HISTORY"]) {
+            let d = &row["details"]["upstream"];
+            assert_eq!(row["event"], "UPSTREAM_REJECTED");
+            assert_eq!(d["operation"], op);
+            assert_eq!(d["stage"], "FETCH");
+            assert_eq!(d["fetch_reason"], "HTTP_STATUS");
+            assert_eq!(d["retryable"], true);
+        }
+    }
+
+    #[test]
+    fn md_http_499_policy_does_not_retry_body_or_admission_rejections() {
+        let mut e = PrimaryGetRejection::http(499, &PrimaryGetMetadata::default()).unwrap();
+        e.reason = PrimaryGetReason::BodyRead;
+        assert_eq!(readonly_fetch_error(&e, Error::Protocol), Error::Protocol);
+        e.reason = PrimaryGetReason::HttpStatus;
+        e.metadata.observed_body_bytes = 1;
+        assert_eq!(readonly_fetch_error(&e, Error::Protocol), Error::Protocol);
+        e.metadata.observed_body_bytes = 0;
+        e.metadata.transport_complete = true;
+        assert_eq!(readonly_fetch_error(&e, Error::Protocol), Error::Protocol);
+    }
 }
 pub(crate) fn admission(
     j: &Journal,

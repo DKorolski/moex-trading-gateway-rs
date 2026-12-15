@@ -51,7 +51,22 @@ fn diagnostic(j: &Journal) -> Value {
 #[tokio::test]
 #[ignore = "requires disposable local Redis"]
 async fn night2_ws_disconnect_opaque_connect_then_resync_and_fresh_data_without_ack() {
-    let (f, c, j) = setup("night2-reconnect", 0).await;
+    reconnect_then_resync_and_fresh_data_without_ack(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable local Redis"]
+async fn ws_reconnect_resync_http_499_waits_then_advances_to_ready_without_ack() {
+    reconnect_then_resync_and_fresh_data_without_ack(true).await;
+}
+
+async fn reconnect_then_resync_and_fresh_data_without_ack(http_499: bool) {
+    let name = if http_499 {
+        "http-499"
+    } else {
+        "night2-reconnect"
+    };
+    let (f, c, j) = setup(name, 0).await;
     let (p, known) = prefix(&c, f.state.cut - 180000).await;
     let (stop, rx) = watch::channel(false);
     let task = tokio::spawn(worker(
@@ -63,17 +78,40 @@ async fn night2_ws_disconnect_opaque_connect_then_resync_and_fresh_data_without_
         rx,
     ));
     resilience::wait_event(&j, "READY").await;
-    f.state.opaque_connect.store(1, Ordering::SeqCst);
+    if http_499 {
+        f.state.resync_mode.store(110, Ordering::SeqCst);
+    } else {
+        f.state.opaque_connect.store(1, Ordering::SeqCst);
+    }
     f.state.disconnect.notify_one();
     resilience::wait_event(&j, "REST_RESYNC_REJECTED").await;
     let d = diagnostic(&j);
     assert_eq!(d["stage"], "FETCH");
-    assert_eq!(d["reason"]["FETCH"], "UNKNOWN_TRANSPORT");
     assert_eq!(d["retryable"], true);
     assert_eq!(d["connection_generation"], 2);
-    assert_eq!(d["metadata"]["transport"]["is_connect"], true);
-    assert!(d["metadata"]["http_status"].is_null());
     assert_eq!(d["metadata"]["observed_body_bytes"], 0);
+    assert_eq!(d["metadata"]["transport_complete"], false);
+    assert!(d["metadata"]["response_sha256"].is_null());
+    if http_499 {
+        assert_eq!(d["reason"]["FETCH"], "HTTP_STATUS");
+        assert_eq!(d["metadata"]["http_status"], 499);
+        assert!(d["metadata"]["declared_body_bytes"].as_u64().unwrap() > 0);
+    } else {
+        assert_eq!(d["reason"]["FETCH"], "UNKNOWN_TRANSPORT");
+        assert_eq!(d["metadata"]["transport"]["is_connect"], true);
+        assert!(d["metadata"]["http_status"].is_null());
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !j
+            .fixture_lines()
+            .iter()
+            .any(|e| e["event"] == "BACKOFF" && e["connection_generation"] == 2)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("backoff after failed REST resync");
     let before = j.fixture_lines();
     assert!(before
         .iter()
@@ -91,7 +129,11 @@ async fn night2_ws_disconnect_opaque_connect_then_resync_and_fresh_data_without_
     assert!(!before
         .iter()
         .any(|e| e["event"] == "READY" && e["connection_generation"] == 2));
-    f.state.opaque_connect.store(0, Ordering::SeqCst);
+    if http_499 {
+        f.state.resync_mode.store(0, Ordering::SeqCst);
+    } else {
+        f.state.opaque_connect.store(0, Ordering::SeqCst);
+    }
     tokio::time::timeout(Duration::from_secs(8), async {
         while !j
             .fixture_lines()
@@ -115,7 +157,9 @@ async fn night2_ws_disconnect_opaque_connect_then_resync_and_fresh_data_without_
         events[index("READY")]["details"]["fresh_bar_observed"],
         true
     );
-    assert!(!events.iter().any(|e| e["event"] == "SOURCE_HOLD"));
+    assert!(!events
+        .iter()
+        .any(|e| e["event"] == "SOURCE_HOLD" || e["event"] == "SECURITY_HOLD"));
     assert_eq!(
         p.known_range(known.open_ms, known.close_ms).await.unwrap(),
         vec![known]

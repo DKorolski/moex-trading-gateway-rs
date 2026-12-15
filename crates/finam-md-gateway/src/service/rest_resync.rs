@@ -146,15 +146,13 @@ pub(super) async fn fetch(
         )),
     };
     result.map_err(|r| {
-        let error = if r.failure == PrimaryGetFailure::Authentication {
-            Error::AuthBinding
-        } else if r.retryable() || r.opaque_connect_without_response() {
+        let error = if r.opaque_connect_without_response() {
             // Same WAIT/backoff as other external unavailability: pause the
             // existing data/subscription budget without refilling either.
             // A new connection still needs strict resync and fresh WS DATA.
             Error::UpstreamUnavailable
         } else {
-            Error::Protocol
+            super::upstream_diagnostics::readonly_fetch_error(&r, Error::Protocol)
         };
         let diagnostic = Diagnostic {
             stage: Stage::Fetch,
