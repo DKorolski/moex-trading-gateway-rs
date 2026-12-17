@@ -37,6 +37,86 @@ impl reqwest::dns::Resolve for OpaqueResolver {
         Box::pin(async { Err(std::io::Error::other("fixture-private-do-not-log").into()) })
     }
 }
+
+#[tokio::test]
+async fn md_opaque_connect_applies_to_schedule_and_m10_fetch_only() {
+    use upstream_diagnostics::{fetch, readonly_fetch_error, Operation};
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .dns_resolver(Arc::new(OpaqueResolver))
+        .build()
+        .unwrap();
+    let error = client
+        .get("http://fixture.invalid/")
+        .send()
+        .await
+        .unwrap_err();
+    let mut observed = PrimaryGetRejection::transport(error, false, &PrimaryGetMetadata::default());
+    // Same typed signature as USDRUBF Schedule FETCH 17 Dec 13:51:25 MSK:
+    // connect/request, Other/no errno, untruncated, not TLS, no HTTP or body.
+    assert_eq!(observed.failure, PrimaryGetFailure::Unavailable);
+    assert_eq!(observed.reason, PrimaryGetReason::UnknownTransport);
+    assert!(observed.opaque_connect_without_response());
+    assert!(!observed.retryable()); // Shared broker policy is unchanged.
+    // Replay the three metadata fields that differ from the captured FETCH.
+    observed.metadata.requested_at_ms = Some(1797504685968);
+    observed.metadata.observed_at_ms = Some(1797504685973);
+    observed.metadata.transport.as_mut().unwrap().source_depth = 2;
+    assert!(observed.opaque_connect_without_response());
+
+    for (operation, strict, range) in [
+        (Operation::Schedule, Error::Calendar, None),
+        (Operation::M10History, Error::Protocol, Some((1, 2))),
+    ] {
+        let journal = Journal::new("opaque-md-get".into(), ShadowInstrument::Usdrubf);
+        let result = fetch(
+            &journal,
+            operation,
+            600,
+            340,
+            range,
+            observed.clone(),
+            strict,
+        );
+        assert_eq!(result, Error::UpstreamUnavailable);
+        assert!(crate::availability::waiting(result));
+        let rows = journal.fixture_lines();
+        let details = &rows[0]["details"]["upstream"];
+        assert_eq!(details["stage"], "FETCH");
+        assert_eq!(details["fetch_reason"], "UNKNOWN_TRANSPORT");
+        assert_eq!(details["retryable"], true);
+        assert!(!serde_json::to_string(&rows)
+            .unwrap()
+            .contains("fixture-private"));
+
+        for mutate in [
+            |r: &mut PrimaryGetRejection| r.failure = PrimaryGetFailure::Unknown,
+            |r: &mut PrimaryGetRejection| r.metadata.http_status = Some(200),
+            |r: &mut PrimaryGetRejection| r.metadata.declared_body_bytes = Some(0),
+            |r: &mut PrimaryGetRejection| r.metadata.observed_body_bytes = 1,
+            |r: &mut PrimaryGetRejection| r.metadata.transport_complete = true,
+            |r: &mut PrimaryGetRejection| r.metadata.response_sha256 = Some("a".repeat(64)),
+            |r: &mut PrimaryGetRejection| r.metadata.transport = None,
+            |r: &mut PrimaryGetRejection| r.metadata.transport.as_mut().unwrap().is_connect = false,
+            |r: &mut PrimaryGetRejection| r.metadata.transport.as_mut().unwrap().tls_error = true,
+            |r: &mut PrimaryGetRejection| r.metadata.transport.as_mut().unwrap().is_body = true,
+            |r: &mut PrimaryGetRejection| r.metadata.transport.as_mut().unwrap().is_decode = true,
+            |r: &mut PrimaryGetRejection| {
+                r.metadata.transport.as_mut().unwrap().source_truncated = true
+            },
+            |r: &mut PrimaryGetRejection| {
+                r.metadata.transport.as_mut().unwrap().io[0].raw_os_error = Some(13)
+            },
+        ] as [fn(&mut PrimaryGetRejection); 13]
+        {
+            let mut unrelated = observed.clone();
+            mutate(&mut unrelated);
+            assert_eq!(readonly_fetch_error(&unrelated, strict), strict);
+        }
+    }
+}
+
 impl Wire {
     pub(super) fn rest_now(&self) -> DateTime<Utc> {
         self.clock.rest_now()

@@ -132,8 +132,8 @@ impl PrimaryGetRejection {
                 )
     }
     /// Opaque connection availability signature, not a diagnosis of TCP, DNS
-    /// or TLS root cause. Only the MD M1 REST-resync caller opts into waiting.
-    /// Keep the shared GET retry policy unchanged.
+    /// or TLS root cause. Callers must explicitly opt in to this predicate;
+    /// it does not change the shared GET retry policy.
     pub fn opaque_connect_without_response(&self) -> bool {
         let m = &self.metadata;
         self.reason == PrimaryGetReason::UnknownTransport

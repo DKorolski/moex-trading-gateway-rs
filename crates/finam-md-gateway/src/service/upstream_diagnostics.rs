@@ -25,8 +25,9 @@ pub struct Diagnostic {
 }
 
 /// Read-only MD fetch policy, not the shared GET or auth/ISSUANCE policy.
-/// A guarded GET rejected at the HTTP 499 headers supplied no usable snapshot.
-/// Back off and fetch again through the normal admission path.
+/// A guarded GET rejected at HTTP 499 headers or matching the qualified opaque
+/// connect predicate supplied no usable snapshot. Use the existing MD availability
+/// wait/backoff, then fetch again through the normal admission path.
 pub(super) fn readonly_fetch_error(e: &PrimaryGetRejection, strict: Error) -> Error {
     let m = &e.metadata;
     let status_499_before_body = e.failure == PrimaryGetFailure::Integrity
@@ -37,7 +38,7 @@ pub(super) fn readonly_fetch_error(e: &PrimaryGetRejection, strict: Error) -> Er
         && m.response_sha256.is_none();
     if e.failure == PrimaryGetFailure::Authentication {
         Error::AuthBinding
-    } else if e.retryable() || status_499_before_body {
+    } else if e.retryable() || status_499_before_body || e.opaque_connect_without_response() {
         Error::UpstreamUnavailable
     } else {
         strict
