@@ -4,13 +4,18 @@ use serde_json::{json, Value};
 
 #[test]
 fn explicit_additional_instruments_preserve_raw_admission_and_legacy_boundary() {
-    for i in [ShadowInstrument::Usdrubf, ShadowInstrument::Riz6] {
+    for i in [
+        ShadowInstrument::Usdrubf,
+        ShadowInstrument::Riz6,
+        ShadowInstrument::Rih7,
+    ] {
         let mut e = evidence("long");
         let mut body: Value = serde_json::from_str(&e.parts[0].raw_body).unwrap();
         body["symbol"] = json!(i.venue_symbol());
         for row in body["bars"].as_array_mut().unwrap() {
             for field in ["open", "high", "low", "close"] {
-                row[field] = json!({"value":if i==ShadowInstrument::Riz6{"100000"}else{"100.01"}});
+                row[field] =
+                    json!({"value":if i==ShadowInstrument::Usdrubf{"100.01"}else{"100000"}});
             }
         }
         e.parts[0].endpoint = format!(
@@ -29,6 +34,29 @@ fn explicit_additional_instruments_preserve_raw_admission_and_legacy_boundary() 
         replace_body(&mut e, body);
         assert!(AdmittedClosedM1Snapshot::admit_for(i, e, &plan, now).is_err());
     }
+}
+
+#[test]
+fn rih7_rest_echo_cannot_feed_the_legacy_riz6_admission() {
+    let mut e = evidence("short");
+    let mut body: Value = serde_json::from_str(&e.parts[0].raw_body).unwrap();
+    body["symbol"] = json!("RIZ6@RTSX");
+    for row in body["bars"].as_array_mut().unwrap() {
+        for field in ["open", "high", "low", "close"] {
+            row[field] = json!({"value":"100000"});
+        }
+    }
+    e.parts[0].endpoint = "https://api.finam.ru/v1/instruments/RIZ6@RTSX/bars".into();
+    e.parts[0].symbol = "RIZ6@RTSX".into();
+    let p = ClosedM1RequestPlan::new(e.start, e.end, vec![e.end]).unwrap();
+    let now = e.parts[0].received_at;
+    replace_body(&mut e, body.clone());
+    assert!(
+        AdmittedClosedM1Snapshot::admit_for(ShadowInstrument::Riz6, e.clone(), &p, now).is_ok()
+    );
+    body["symbol"] = json!("RIH7@RTSX");
+    replace_body(&mut e, body);
+    assert!(AdmittedClosedM1Snapshot::admit_for(ShadowInstrument::Riz6, e, &p, now).is_err());
 }
 
 fn time(s: &str) -> DateTime<Utc> {

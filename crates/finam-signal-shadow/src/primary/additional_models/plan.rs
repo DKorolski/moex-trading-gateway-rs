@@ -120,7 +120,9 @@ pub(super) fn frozen_size(i: ShadowInstrument) -> Result<Decimal> {
     match i {
         ShadowInstrument::Usdrubf => Ok(Decimal::from(1000)),
         ShadowInstrument::Riz6 => Ok(Decimal::ONE),
-        ShadowInstrument::Imoexf => anyhow::bail!("additional instrument only"),
+        ShadowInstrument::Imoexf | ShadowInstrument::Rih7 => {
+            anyhow::bail!("additional instrument only")
+        }
     }
 }
 pub(super) fn identity(e: &InstrumentEvidence, account: &str, now: i64) -> Result<IdentityReceipt> {

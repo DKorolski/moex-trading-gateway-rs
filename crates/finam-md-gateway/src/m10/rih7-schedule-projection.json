@@ -1,0 +1,29 @@
+{
+  "symbol": "RIH7@RTSX",
+  "sessions": [
+    {"interval":{"end_time":"2026-12-19T06:50:00Z","start_time":"2026-12-18T21:00:00Z"},"type":"CLOSED"},
+    {"interval":{"end_time":"2026-12-19T06:59:01Z","start_time":"2026-12-19T06:59:00Z"},"type":"CLOSED"},
+    {"interval":{"end_time":"2026-12-19T07:00:00Z","start_time":"2026-12-19T06:59:50Z"},"type":"CLOSED"},
+    {"interval":{"end_time":"2026-12-19T21:00:00Z","start_time":"2026-12-19T16:00:00Z"},"type":"CLOSED"},
+    {"interval":{"end_time":"2026-12-20T06:50:00Z","start_time":"2026-12-19T21:00:00Z"},"type":"CLOSED"},
+    {"interval":{"end_time":"2026-12-20T06:59:01Z","start_time":"2026-12-20T06:59:00Z"},"type":"CLOSED"},
+    {"interval":{"end_time":"2026-12-20T07:00:00Z","start_time":"2026-12-20T06:59:50Z"},"type":"CLOSED"},
+    {"interval":{"end_time":"2026-12-20T21:00:00Z","start_time":"2026-12-20T16:00:00Z"},"type":"CLOSED"},
+    {"interval":{"end_time":"2026-12-21T03:50:00Z","start_time":"2026-12-20T21:30:00Z"},"type":"CLOSED"},
+    {"interval":{"end_time":"2026-12-21T03:59:01Z","start_time":"2026-12-21T03:59:00Z"},"type":"CLOSED"},
+    {"interval":{"end_time":"2026-12-21T04:00:00Z","start_time":"2026-12-21T03:59:50Z"},"type":"CLOSED"},
+    {"interval":{"end_time":"2026-12-21T06:00:00Z","start_time":"2026-12-21T04:00:00Z"},"type":"EARLY_TRADING"},
+    {"interval":{"end_time":"2026-12-19T16:00:00Z","start_time":"2026-12-19T07:00:00Z"},"type":"CORE_TRADING"},
+    {"interval":{"end_time":"2026-12-20T16:00:00Z","start_time":"2026-12-20T07:00:00Z"},"type":"CORE_TRADING"},
+    {"interval":{"end_time":"2026-12-21T16:00:00Z","start_time":"2026-12-21T06:00:00Z"},"type":"CORE_TRADING"},
+    {"interval":{"end_time":"2026-12-21T20:50:00Z","start_time":"2026-12-21T16:00:00Z"},"type":"LATE_TRADING"},
+    {"interval":{"end_time":"2026-12-19T06:59:00Z","start_time":"2026-12-19T06:50:00Z"},"type":"OPENING_AUCTION"},
+    {"interval":{"end_time":"2026-12-19T06:59:50Z","start_time":"2026-12-19T06:59:01Z"},"type":"OPENING_AUCTION"},
+    {"interval":{"end_time":"2026-12-20T06:59:00Z","start_time":"2026-12-20T06:50:00Z"},"type":"OPENING_AUCTION"},
+    {"interval":{"end_time":"2026-12-20T06:59:50Z","start_time":"2026-12-20T06:59:01Z"},"type":"OPENING_AUCTION"},
+    {"interval":{"end_time":"2026-12-21T03:59:00Z","start_time":"2026-12-21T03:50:00Z"},"type":"OPENING_AUCTION"},
+    {"interval":{"end_time":"2026-12-21T03:59:50Z","start_time":"2026-12-21T03:59:01Z"},"type":"OPENING_AUCTION"},
+    {"interval":{"end_time":"2026-12-20T21:30:00Z","start_time":"2026-12-20T21:00:00Z"},"type":"CLEARING"},
+    {"interval":{"end_time":"2026-12-21T21:00:00Z","start_time":"2026-12-21T20:50:00Z"},"type":"CLEARING"}
+  ]
+}

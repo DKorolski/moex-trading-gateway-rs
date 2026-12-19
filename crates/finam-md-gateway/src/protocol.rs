@@ -377,6 +377,54 @@ mod tests {
         assert!(p.bound());
     }
     #[test]
+    fn rih7_ws_exact_identity_and_price_grid_with_no_riz6_alias() {
+        let t = Utc.with_ymd_and_hms(2026, 12, 16, 8, 1, 5).unwrap();
+        let opened = |i| {
+            let mut p = Protocol::new(i);
+            p.receive(
+                r#"{"type":"EVENT","eventInfo":{"event":"HANDSHAKE_SUCCESS"}}"#,
+                t,
+            )
+            .unwrap();
+            p.sent().unwrap();
+            p
+        };
+        let mut p = opened(ShadowInstrument::Riz6);
+        let mut f = frame();
+        f["payload"]["symbol"] = "RIH7@RTSX".into();
+        f["payload"]["bars"][0] = serde_json::json!({
+            "timestamp":"2026-12-16T08:00:00Z","open":"2000","high":"2020",
+            "low":"1990","close":"2010","volume":"1"
+        });
+        let Err(r) = p.receive_diagnosed(&f.to_string(), t) else {
+            panic!("successor frame was accepted on RIZ6");
+        };
+        assert_eq!(r.diagnostic.reason, Reason::ForeignSymbol);
+        assert!(!p.bound());
+        f["payload"]["symbol"] = "RIZ6@RTSX".into();
+        assert!(p.receive(&f.to_string(), t).is_ok());
+        assert!(p.bound());
+        assert!(opened(ShadowInstrument::Rih7)
+            .receive(&f.to_string(), t)
+            .is_err());
+        f["payload"]["symbol"] = "RIH7@RTSX".into();
+        f["payload"]["bars"][0]["close"] = "2011".into();
+        assert!(opened(ShadowInstrument::Rih7)
+            .receive(&f.to_string(), t)
+            .is_err());
+        f["payload"]["bars"][0]["close"] = "2010".into();
+        let Observed::Bars {
+            rows, bound_now, ..
+        } = opened(ShadowInstrument::Rih7)
+            .receive(&f.to_string(), t)
+            .unwrap()
+        else {
+            panic!("expected BARS")
+        };
+        assert!(bound_now);
+        assert_eq!(rows[0].instrument, ShadowInstrument::Rih7.instrument());
+    }
+    #[test]
     fn missing_proto_boolean_false_explicit_snapshot_not_live() {
         for flag in [None, Some(false), Some(true)] {
             let mut v = frame();

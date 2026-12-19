@@ -285,6 +285,12 @@ fn validate_get_request(
     expected_venue_symbol: &str,
     additional_shadow: bool,
 ) -> Result<Stage8bP1fO2GetRouteKindV1, Stage8bP1fO2GetErrorV1> {
+    // The existing IMOEXF and additional instrument scopes remain distinct.
+    if additional_shadow
+        && ShadowInstrument::from_venue(expected_venue_symbol) == Some(ShadowInstrument::Rih7)
+    {
+        return validate_rih7_market_get(method, encoded_path, query, expected_account_id);
+    }
     if method != "GET"
         || !canonical_identity(expected_account_id)
         || if additional_shadow {
@@ -337,6 +343,30 @@ fn validate_get_request(
         }
         _ => Err(Stage8bP1fO2GetErrorV1::GuardRejected),
     }
+}
+
+fn validate_rih7_market_get(
+    method: &str,
+    path: &str,
+    query: &[(String, String)],
+    account: &str,
+) -> Result<Stage8bP1fO2GetRouteKindV1, Stage8bP1fO2GetErrorV1> {
+    let venue = ShadowInstrument::Rih7.venue_symbol();
+    if method != "GET" || !canonical_identity(account) {
+        return Err(Stage8bP1fO2GetErrorV1::GuardRejected);
+    }
+    if path == encoded_path_for(&["v1", "assets", venue])?
+        && query == [("account_id".into(), account.into())]
+    {
+        return Ok(Stage8bP1fO2GetRouteKindV1::AssetMetadata);
+    }
+    if path == encoded_path_for(&["v1", "assets", venue, "schedule"])? && query.is_empty() {
+        return Ok(Stage8bP1fO2GetRouteKindV1::AssetSchedule);
+    }
+    if path == encoded_path_for(&["v1", "instruments", venue, "bars"])? && valid_bars_query(query) {
+        return Ok(Stage8bP1fO2GetRouteKindV1::Bars);
+    }
+    Err(Stage8bP1fO2GetErrorV1::GuardRejected)
 }
 
 fn valid_bars_query(query: &[(String, String)]) -> bool {
@@ -393,6 +423,68 @@ fn lower_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rih7_market_scope_is_exact_and_legacy_routes_cannot_open_it() {
+        let account = "FIXTURE_ACCOUNT";
+        let v = "RIH7@RTSX";
+        let asset = encoded_path_for(&["v1", "assets", v]).unwrap();
+        let sched = encoded_path_for(&["v1", "assets", v, "schedule"]).unwrap();
+        let bars = encoded_path_for(&["v1", "instruments", v, "bars"]).unwrap();
+        let q = [("account_id".into(), account.into())];
+        let bar_query = [
+            ("timeframe".into(), "TIME_FRAME_M1".into()),
+            ("interval.start_time".into(), "2026-12-16T04:00:00Z".into()),
+            ("interval.end_time".into(), "2026-12-16T04:10:00Z".into()),
+        ];
+        assert!(validate_rih7_market_get("GET", &asset, &q, account).is_ok());
+        assert!(validate_rih7_market_get("GET", &sched, &[], account).is_ok());
+        assert!(validate_rih7_market_get("GET", &bars, &bar_query, account).is_ok());
+        for path in [
+            encoded_path_for(&["v1", "assets", v, "params"]).unwrap(),
+            encoded_path_for(&["v1", "accounts", account]).unwrap(),
+            encoded_path_for(&["v1", "accounts", account, "orders"]).unwrap(),
+            encoded_path_for(&["v1", "assets", "RIZ6@RTSX"]).unwrap(),
+            encoded_path_for(&["v1", "assets", "RIH7@MISX"]).unwrap(),
+        ] {
+            assert!(validate_rih7_market_get("GET", &path, &q, account).is_err());
+            assert!(validate_rih7_market_get("GET", &path, &[], account).is_err());
+        }
+        assert!(validate_rih7_market_get("POST", &asset, &q, account).is_err());
+        assert!(validate_rih7_market_get("GET", &asset, &q, "OTHER").is_err());
+        assert!(
+            validate_rih7_market_get("GET", &asset, &[q[0].clone(), q[0].clone()], account)
+                .is_err()
+        );
+        assert!(validate_rih7_market_get("GET", &sched, &q, account).is_err());
+        let wrong_frame = [
+            ("timeframe".into(), "TIME_FRAME_M10".into()),
+            bar_query[1].clone(),
+            bar_query[2].clone(),
+        ];
+        assert!(validate_rih7_market_get("GET", &bars, &wrong_frame, account).is_err());
+        assert!(validate_get_request("GET", &asset, &q, account, v, false).is_err());
+        let c = Stage8bP1fO2GetOnlyClientV1::for_shadow_instrument(account, ShadowInstrument::Rih7)
+            .unwrap();
+        assert_eq!(c.shadow_instrument(), ShadowInstrument::Rih7);
+        for route in [
+            Stage8bP1fO2GetRouteV1::AssetMetadata,
+            Stage8bP1fO2GetRouteV1::AssetSchedule,
+            Stage8bP1fO2GetRouteV1::Bars {
+                start_time: bar_query[1].1.clone(),
+                end_time: bar_query[2].1.clone(),
+            },
+        ] {
+            c.render_and_validate(&route).unwrap();
+        }
+        for route in [
+            Stage8bP1fO2GetRouteV1::AssetParams,
+            Stage8bP1fO2GetRouteV1::Account,
+            Stage8bP1fO2GetRouteV1::AccountOrders,
+        ] {
+            assert!(c.render_and_validate(&route).is_err());
+        }
+    }
 
     #[test]
     fn additional_shadow_clients_are_exact_market_only_and_legacy_stays_closed() {

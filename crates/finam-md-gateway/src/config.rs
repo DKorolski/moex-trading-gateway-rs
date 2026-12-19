@@ -3,6 +3,8 @@ use broker_finam::ShadowInstrument;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub const RIH7_DATASET: &str = "continuous-rih7-v1";
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -109,6 +111,15 @@ impl Config {
             }
             _ => false,
         };
+        let rih7 = self.instruments.contains(&ShadowInstrument::Rih7);
+        if (self.run_id == RIH7_DATASET) != rih7
+            || rih7
+                && (self.instruments != [ShadowInstrument::Rih7]
+                    || self.continuous.is_none()
+                    || !matches!(info.addr, redis::ConnectionAddr::Tcp(_, port) if !matches!(port, 0 | 6379 | 6397)))
+        {
+            return Err(Error::Config);
+        }
         if !lifecycle
             || !safe(&self.run_id)
             || !safe(&self.account_id)
@@ -211,6 +222,39 @@ mod tests {
         let c = Config::parse(&serde_json::to_vec(&value()).unwrap()).unwrap();
         assert_eq!(c.instruments.len(), 3);
         assert_eq!(c.prefix(), "finam_md_v1:fixture");
+    }
+    #[test]
+    fn rih7_requires_its_own_continuous_dataset_and_redis() {
+        use serde_json::json;
+        let mut v = value();
+        let parse = |v: &serde_json::Value| Config::parse(&serde_json::to_vec(v).unwrap());
+        v["instruments"] = json!(["rih7"]);
+        assert!(parse(&v).is_err());
+        v["run_id"] = json!(RIH7_DATASET);
+        assert!(parse(&v).is_err());
+        v.as_object_mut().unwrap().remove("run_for_seconds");
+        v["schema_version"] = json!(2);
+        v["m10"] = json!(true);
+        v["continuous"] = json!({
+            "mode":"continuous", "state_dir":"/fixtures/state", "calendar_policy_file":"/fixtures/calendar",
+            "retention":{"m1_days":7,"m10_days":32,"archive_days":90},
+            "capacity":{"redis_maxmemory_bytes":16777216,"min_free_disk_bytes":1048576,
+                "archive_max_bytes":1048576,"max_m1_rows":1440,"max_m10_rows":144,"max_session_rows":4}
+        });
+        for port in [6379, 6397] {
+            v["redis_url"] = json!(format!("redis://127.0.0.1:{port}/15"));
+            assert!(parse(&v).is_err());
+        }
+        v["redis_url"] = json!("redis://127.0.0.1:6498/15");
+        let c = parse(&v).unwrap();
+        assert_eq!(c.prefix(), "finam_md_v1:continuous-rih7-v1");
+        for instruments in [json!(["riz6"]), json!(["rih7", "riz6"])] {
+            v["instruments"] = instruments;
+            assert!(parse(&v).is_err());
+        }
+        v["instruments"] = json!(["rih7"]);
+        v["run_id"] = json!("continuous-v1");
+        assert!(parse(&v).is_err());
     }
     #[test]
     fn closed_namespace_and_explicit_source() {

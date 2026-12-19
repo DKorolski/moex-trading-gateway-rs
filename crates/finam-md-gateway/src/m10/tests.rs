@@ -49,7 +49,7 @@ pub(crate) fn raw(p: &Plan, label: i64, minutes: &[i64]) -> ClosedM1SnapshotEvid
         .enumerate()
         .map(|(n, m)| {
             json!({"timestamp":text(label+m*60000),
-        "open":{"value":if n==0{"2000"}else if p.instrument==ShadowInstrument::Riz6{"2010"}else{"2005"}},"high":{"value":"2020"},"low":{"value":"1990"},
+        "open":{"value":if n==0{"2000"}else if matches!(p.instrument, ShadowInstrument::Riz6 | ShadowInstrument::Rih7){"2010"}else{"2005"}},"high":{"value":"2020"},"low":{"value":"1990"},
         "close":{"value":if n==0{"2000"}else{"2010"}},"volume":{"value":if n==0{"3"}else{"7"}}})
         })
         .collect::<Vec<_>>();
@@ -94,6 +94,41 @@ fn rewrite(s: &mut PrimaryScheduleSnapshotV1, value: Value) {
     s.raw_body = value.to_string();
     s.declared_body_bytes = Some(s.raw_body.len() as u64);
     s.response_sha256 = crate::digest(s.raw_body.as_bytes());
+}
+#[test]
+fn rih7_schedule_projection_passes_real_admission_but_is_not_eod() {
+    let i = ShadowInstrument::Rih7;
+    let mut s = snapshot(i);
+    // Sanitized capture projection; this is not the original HTTP body.
+    let captured = DateTime::from_timestamp_millis(1797686085776).unwrap();
+    s.requested_at = captured;
+    s.received_at = captured;
+    let projection: Value =
+        serde_json::from_str(include_str!("rih7-schedule-projection.json")).unwrap();
+    rewrite(&mut s, projection.clone());
+    let now = captured.timestamp_millis();
+    let cal = calendar::Calendar::admit(s.clone(), i, now).unwrap();
+    let mut plans = cal.days.keys().map(|d| cal.plan(*d).unwrap().unwrap());
+    for (first, last, count) in [
+        ("2026-12-19T06:50:00Z", "2026-12-19T15:50:00Z", 55),
+        ("2026-12-20T06:50:00Z", "2026-12-20T15:50:00Z", 55),
+        ("2026-12-21T03:50:00Z", "2026-12-21T20:40:00Z", 102),
+    ] {
+        let timestamp = |v: &str| DateTime::parse_from_rfc3339(v).unwrap().timestamp_millis();
+        let p = plans.next().unwrap();
+        assert_eq!(p.instrument, i);
+        assert_eq!(p.labels.len(), count);
+        assert_eq!(p.labels.first(), Some(&timestamp(first)));
+        assert_eq!(p.labels.last(), Some(&timestamp(last)));
+        assert!(Eod::build(p, vec![], now).is_err());
+    }
+    assert!(plans.next().is_none());
+    assert!(calendar::Calendar::admit(s.clone(), i, now + 86400001).is_err());
+    assert!(calendar::Calendar::admit(s.clone(), ShadowInstrument::Riz6, now).is_err());
+    let mut foreign = projection;
+    foreign["symbol"] = "RIZ6@RTSX".into();
+    rewrite(&mut s, foreign);
+    assert!(calendar::Calendar::admit(s, i, now).is_err());
 }
 #[test]
 fn sparse_m10_preserves_nominal_boundaries_and_decimal_math() {
@@ -831,12 +866,29 @@ async fn m10_script_write_failure_never_exposes_uncheckpointed_slot() {
 #[tokio::test]
 #[ignore = "requires a disposable local Redis, never operational Redis"]
 async fn m10_redis_restore_prefix_terminal_and_eod_cross_validation() {
+    assert_m10_redis_restore_prefix_terminal_and_eod(ShadowInstrument::Imoexf).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable local Redis, never operational Redis"]
+async fn rih7_redis_restore_prefix_terminal_and_eod_cross_validation() {
+    assert_m10_redis_restore_prefix_terminal_and_eod(ShadowInstrument::Rih7).await;
+}
+
+async fn assert_m10_redis_restore_prefix_terminal_and_eod(i: ShadowInstrument) {
     let url = std::env::var("FINAM_MD_TEST_REDIS_URL").unwrap();
-    let i = ShadowInstrument::Imoexf;
-    let prefix = format!("finam_md_v1:m10-store-fixture-{}", std::process::id());
+    let lane = i.symbol().to_ascii_lowercase();
+    let prefix = format!(
+        "finam_md_v1:m10-store-{lane}-fixture-{}",
+        std::process::id()
+    );
     let source = Publisher::connect(&url, &prefix, i).await.unwrap();
     let db = Store::new(source, &prefix, i);
-    let p = plan();
+    let p = calendar::Calendar::admit(snapshot(i), i, Utc::now().timestamp_millis())
+        .unwrap()
+        .plan(calendar::day_start(base()).unwrap())
+        .unwrap()
+        .unwrap();
     db.append_session(&Session::Plan(p.clone())).await.unwrap();
     let first = slot(&p, 0, &[1, 8]);
     db.append_slot(&first, &p).await.unwrap();
@@ -876,7 +928,7 @@ async fn m10_redis_restore_prefix_terminal_and_eod_cross_validation() {
     assert_eq!(db.session().await.unwrap(), Some(Session::Eod(eod)));
     let mut c = db.source.connection();
     let _: usize = redis::cmd("XDEL")
-        .arg(format!("{prefix}:imoexf:m10"))
+        .arg(format!("{prefix}:{lane}:m10"))
         .arg(format!("{}-0", p.labels[0]))
         .query_async(&mut c)
         .await
